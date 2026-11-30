@@ -3,6 +3,7 @@ from __future__ import annotations
 import configparser
 import hashlib
 import json
+import math
 import time
 from bisect import bisect_right
 from collections import Counter, defaultdict
@@ -104,6 +105,13 @@ EXPLICIT_SOUND_INDEX_VALUE_MASK = int(
 )
 EXPLICIT_SOUND_INDEX_VALUE_SHIFT = int(
     _FLAGS_BY_KEY["EXPLICIT_SOUND_INDEX"]["valueShift"]
+)
+EXTENDED_NOTE_ID_FLAG_MASK = _flag_mask("EXTENDED_NOTE_ID")
+EXTENDED_NOTE_ID_VALUE_MASK = int(
+    _FLAGS_BY_KEY["EXTENDED_NOTE_ID"]["valueMask"]
+)
+EXTENDED_NOTE_ID_VALUE_SHIFT = int(
+    _FLAGS_BY_KEY["EXTENDED_NOTE_ID"]["valueShift"]
 )
 STICKY_CONTROL_KINDS = frozenset(
     str(kind)
@@ -334,6 +342,8 @@ def known_flag_mask_for_note(note_type: int, flag: int) -> int:
     known_mask = KNOWN_FLAG_MASK
     if flag & EXPLICIT_SOUND_INDEX_FLAG_MASK:
         known_mask |= EXPLICIT_SOUND_INDEX_VALUE_MASK
+    if flag & EXTENDED_NOTE_ID_FLAG_MASK:
+        known_mask |= EXTENDED_NOTE_ID_VALUE_MASK
     return known_mask
 
 
@@ -353,6 +363,14 @@ def _explicit_sound_index(flag: int) -> int | None:
     return (
         flag & EXPLICIT_SOUND_INDEX_VALUE_MASK
     ) >> EXPLICIT_SOUND_INDEX_VALUE_SHIFT
+
+
+def _extended_note_id(flag: int) -> int | None:
+    if not flag & EXTENDED_NOTE_ID_FLAG_MASK:
+        return None
+    return (
+        flag & EXTENDED_NOTE_ID_VALUE_MASK
+    ) >> EXTENDED_NOTE_ID_VALUE_SHIFT
 
 
 def _optional_string(value: object) -> str | None:
@@ -484,10 +502,15 @@ CORNER_FLAG_EFFECTS = {
     for flag in PACENOTE_MAPPING_DATA["flags"]
     if (effect := _flag_corner_effect(flag)) is not None
 }
-LONG_CALL_MODIFIERS = {
-    str(call): str(modifier)
-    for call, modifier in _FLAGS_BY_KEY["LONG"].get("callModifiers", {}).items()
+FLAG_CALL_MODIFIERS = {
+    int(flag["mask"]): {
+        str(call): str(modifier)
+        for call, modifier in flag["callModifiers"].items()
+    }
+    for flag in PACENOTE_MAPPING_DATA["flags"]
+    if isinstance(flag.get("callModifiers"), dict) and flag["callModifiers"]
 }
+LONG_CALL_MODIFIERS = FLAG_CALL_MODIFIERS.get(LONG_FLAG_MASK, {})
 UNRESOLVED_FLAG_MASKS = frozenset(
     int(flag["mask"])
     for flag in PACENOTE_MAPPING_DATA["flags"]
@@ -510,18 +533,39 @@ def _fixed_corner_flag_mask(catalog: PacenoteCatalog) -> int:
     return mask
 
 
-def _long_call_modifier(
+def _flag_call_modifier(
     definition: NoteDefinition,
     flag: int,
     catalog: PacenoteCatalog,
-) -> str | None:
-    if (
-        not flag & LONG_FLAG_MASK
-        or catalog.corner_flag_effects.get(LONG_FLAG_MASK)
-        != CORNER_FLAG_EFFECTS[LONG_FLAG_MASK]
-    ):
+) -> tuple[str, int] | None:
+    modifier = definition.modifier or ""
+    if not modifier:
         return None
-    return LONG_CALL_MODIFIERS.get(definition.modifier or "")
+    for bit, replacements in FLAG_CALL_MODIFIERS.items():
+        if not (flag & bit) or modifier not in replacements:
+            continue
+        if (
+            bit in CORNER_FLAG_EFFECTS
+            and catalog.corner_flag_effects.get(bit) != CORNER_FLAG_EFFECTS[bit]
+        ):
+            continue
+        if (
+            bit in FLAG_MODIFIERS
+            and catalog.flag_modifiers.get(bit) != FLAG_MODIFIERS[bit]
+        ):
+            continue
+        return replacements[modifier], bit
+    return None
+
+
+def _is_hairpin_tight_modifier(definition: NoteDefinition | None) -> bool:
+    return (
+        definition is not None
+        and definition.custom
+        and definition.source_name == "TIGHT"
+        and not definition.spoken
+        and definition.corner_modifier is None
+    )
 
 
 def _corner_flag_name(mask: int) -> str:
@@ -1247,9 +1291,9 @@ def _human_beamng_description(entry: dict[str, object]) -> str:
             elif length_mode == "longer":
                 add("long")
             risk_intensity = item.get("riskIntensity")
-            if risk_intensity == -1:
+            if risk_intensity == 1:
                 add("minus")
-            elif risk_intensity == 1:
+            elif risk_intensity == -1:
                 add("plus")
         elif item_type == "caution":
             level = item.get("level")
@@ -1757,6 +1801,14 @@ def rbr_install_root(stage: RbrStage) -> Path:
     return stage.root if stage.source_format == "original" else stage.root.parents[2]
 
 
+_SUPPLEMENTARY_CONFIG_FILES = (
+    "Numeric.ini",
+    "Descriptive-fr.ini",
+    "packages/Extended-cz.ini",
+    "packages/Extended-fr.ini",
+)
+
+
 def load_pacenote_catalog_from_root(
     rbr_root: Path,
     *,
@@ -1787,6 +1839,17 @@ def load_pacenote_catalog_from_root(
                 if existing is not None
                 else definition
             )
+        for supplementary_name in _SUPPLEMENTARY_CONFIG_FILES:
+            supplementary_path = config_root / supplementary_name
+            if not filesystem.is_file(supplementary_path):
+                continue
+            extra, _extra_issues = _read_plugin_definitions(
+                config_root,
+                supplementary_path,
+            )
+            for note_id, definition in extra.items():
+                if note_id not in definitions:
+                    definitions[note_id] = definition
     else:
         config_path = None
     overrides = load_pacenote_overrides() if apply_overrides else {}
@@ -2077,9 +2140,15 @@ def _flag_reference_entry(flag: dict[str, object]) -> PacenoteReferenceEntry:
         "scoped": "metadata",
         "unresolved": "unresolved",
     }[status]
+    call_modifiers = FLAG_CALL_MODIFIERS.get(int(flag["mask"]), {})
     if kind == "modifier":
         result = f'Adds the "{_humanize_pacenote_text(value or "")}" modifier'
         detail = "It can be reported as dropped when the generated note has no free modifier slot."
+        for call, modifier in call_modifiers.items():
+            detail += (
+                f' On a "{_humanize_pacenote_text(call)}" call it becomes '
+                f'"{_humanize_pacenote_text(modifier)}" instead.'
+            )
     elif kind == "cornerShape":
         result = f'Changes a corner to "{_humanize_pacenote_text(value or "")}"'
         detail = "It applies only to a converted corner; otherwise the modifier is reported as dropped."
@@ -2091,7 +2160,7 @@ def _flag_reference_entry(flag: dict[str, object]) -> PacenoteReferenceEntry:
     elif kind == "cornerLengthMode":
         result = "Makes a corner longer"
         detail = "It applies only to a converted corner; otherwise the modifier is reported as dropped."
-        for call, modifier in LONG_CALL_MODIFIERS.items():
+        for call, modifier in call_modifiers.items():
             detail += (
                 f' On a "{_humanize_pacenote_text(call)}" call it becomes '
                 f'"{_humanize_pacenote_text(modifier)}" instead.'
@@ -2105,6 +2174,12 @@ def _flag_reference_entry(flag: dict[str, object]) -> PacenoteReferenceEntry:
         detail = (
             "Bits 16–18 select an RBR sound variation when this bit is set; "
             "BeamNG does not reproduce the source audio selection."
+        )
+    elif flag["key"] == "EXTENDED_NOTE_ID":
+        result = "Preserves the extended Pacenote Plugin ID as metadata"
+        detail = (
+            "Bits 19–31 carry the original Pacenote Plugin ID when saved "
+            "with a legacy fallback note ID."
         )
     elif flag["key"] == "NO_LINK_OR_STICKY":
         result = "Preserves No Link or Sticky as metadata"
@@ -2512,7 +2587,10 @@ def _set_modifier(
     *,
     corner: bool,
 ) -> bool:
-    for slot in (("5", "6") if corner else ("2", "3")):
+    slots = ("5", "6") if corner else ("2", "3")
+    if any(items[slot].get("type") == modifier for slot in slots):
+        return True
+    for slot in slots:
         if not items[slot]:
             items[slot] = {"type": modifier}
             return True
@@ -2529,8 +2607,14 @@ def _apply_corner_effect(
         items["4"]["lengthMode"] = effect.length_mode
     if effect.risk_intensity:
         items["4"]["riskIntensity"] = effect.risk_intensity
-    if effect.caution and not items["1"]:
-        items["1"] = {"type": "caution", "level": effect.caution}
+    if effect.caution:
+        existing_level = (
+            int(items["1"]["level"])
+            if items["1"] and isinstance(items["1"].get("level"), int)
+            else 0
+        )
+        if effect.caution > existing_level:
+            items["1"] = {"type": "caution", "level": effect.caution}
 
 
 def _structured_items(
@@ -2606,17 +2690,455 @@ def _apply_corner_modifier(
     definition: NoteDefinition,
     modifier: CornerModifier,
 ) -> NoteDefinition:
+    descriptor = definition.descriptor
+    risk_intensity = (
+        modifier.risk_intensity
+        if modifier.risk_intensity
+        else definition.corner_risk_intensity
+    )
+    if descriptor == "hairpin" and risk_intensity:
+        descriptor = "tightHairpin" if risk_intensity > 0 else "openHairpin"
+        risk_intensity = 0
     return replace(
         definition,
+        descriptor=descriptor,
         corner_shape=modifier.shape or definition.corner_shape,
         corner_length_mode=modifier.length_mode or definition.corner_length_mode,
-        corner_risk_intensity=(
-            modifier.risk_intensity
-            if modifier.risk_intensity
-            else definition.corner_risk_intensity
-        ),
+        corner_risk_intensity=risk_intensity,
         corner_caution=max(definition.corner_caution, modifier.caution),
     )
+
+
+_CORNER_TARGET_DIAMETER = {
+    "K": (35.0, 68.0, 50.0),
+    "medium": (66.0, 120.0, 90.0),
+    "fast": (118.0, 240.0, 160.0),
+    "easy": (195.0, 600.0, 290.0),
+}
+
+# BeamNG one_to_six.lua (short_max, std_max, half_long_max, long_max) in arc meters.
+_BEAMNG_LENGTH_BUCKETS = {
+    1: (10.0, 20.0, 30.0, 45.0),
+    2: (15.0, 30.0, 45.0, 60.0),
+    3: (20.0, 40.0, 60.0, 90.0),
+    4: (35.0, 60.0, 90.0, 130.0),
+    5: (40.0, 70.0, 105.0, 150.0),
+    6: (45.0, 80.0, 120.0, 180.0),
+}
+
+_CORNER_CANDIDATE_SPANS = (
+    6.0,
+    9.0,
+    12.0,
+    16.0,
+    21.0,
+    26.0,
+    32.0,
+    38.0,
+    45.0,
+    54.0,
+    65.0,
+    78.0,
+    95.0,
+    115.0,
+    140.0,
+)
+
+
+@dataclass(frozen=True)
+class _DrivelineCurve:
+    div_pts: np.ndarray
+    prefix: np.ndarray
+    rbr_d: np.ndarray
+
+    def rbr_d_to_arc_index(self, distance: float) -> tuple[int, float]:
+        clamped = max(
+            float(self.rbr_d[0]),
+            min(float(self.rbr_d[-1]), float(distance)),
+        )
+        index = max(
+            0,
+            min(
+                len(self.rbr_d) - 2,
+                int(np.searchsorted(self.rbr_d, clamped, side="right")) - 1,
+            ),
+        )
+        span = float(self.rbr_d[index + 1] - self.rbr_d[index])
+        factor = 0.0 if span <= 1e-12 else (clamped - float(self.rbr_d[index])) / span
+        arc = float(
+            self.prefix[index]
+            + factor * (self.prefix[index + 1] - self.prefix[index])
+        )
+        return index, arc
+
+    def sample_at_arc(self, arc: float) -> tuple[np.ndarray, np.ndarray]:
+        clamped = max(0.0, min(float(self.prefix[-1]), float(arc)))
+        index = max(
+            0,
+            min(
+                len(self.div_pts) - 2,
+                int(np.searchsorted(self.prefix, clamped, side="right")) - 1,
+            ),
+        )
+        seg = float(self.prefix[index + 1] - self.prefix[index])
+        factor = 0.0 if seg <= 1e-12 else (clamped - float(self.prefix[index])) / seg
+        position = (
+            self.div_pts[index] * (1.0 - factor)
+            + self.div_pts[index + 1] * factor
+        )
+        tangent = self.div_pts[index + 1] - self.div_pts[index]
+        length = float(np.linalg.norm(tangent))
+        if length > 1e-8:
+            tangent = tangent / length
+        else:
+            tangent = np.array((0.0, 1.0, 0.0), dtype=np.float64)
+        return position, tangent
+
+
+def _build_driveline_curve(
+    nodes: np.ndarray,
+    node_dists: np.ndarray,
+    *,
+    min_num_div: int = 10,
+    min_spacing: float = 2.0,
+    max_div_spacing: float = 20.0,
+) -> _DrivelineCurve | None:
+    """Centripetal Catmull-Rom matching BeamNG drivelineV3.lua subdivision."""
+    count = len(nodes)
+    if count < 2:
+        return None
+    idx = np.arange(count - 1)
+    p0 = nodes[np.maximum(0, idx - 1)]
+    p1 = nodes[idx]
+    p2 = nodes[idx + 1]
+    p3 = nodes[np.minimum(count - 1, idx + 2)]
+
+    seg_lens = np.linalg.norm(p2 - p1, axis=1)
+    num_divs = np.maximum(
+        min_num_div,
+        np.floor(seg_lens / max_div_spacing + 0.5).astype(np.int64),
+    )
+    if min_spacing > 0:
+        max_divs = np.maximum(1, np.floor(seg_lens / min_spacing).astype(np.int64))
+        num_divs = np.minimum(num_divs, max_divs)
+
+    d01 = np.sqrt(np.maximum(np.linalg.norm(p1 - p0, axis=1), 1e-6))
+    d12 = np.sqrt(np.maximum(seg_lens, 1e-6))
+    d23 = np.sqrt(np.maximum(np.linalg.norm(p3 - p2, axis=1), 1e-6))
+
+    total_pts = int(np.sum(num_divs)) + 1
+    seg_ids = np.empty(total_pts, dtype=np.int64)
+    us = np.empty(total_pts, dtype=np.float64)
+    seg_ids[0] = 0
+    us[0] = 0.0
+    pos = 1
+    for seg_i in range(count - 1):
+        nd = int(num_divs[seg_i])
+        seg_ids[pos : pos + nd] = seg_i
+        us[pos : pos + nd] = np.arange(1, nd + 1, dtype=np.float64) / nd
+        pos += nd
+
+    P0 = p0[seg_ids]
+    P1 = p1[seg_ids]
+    P2 = p2[seg_ids]
+    P3 = p3[seg_ids]
+    t1 = d01[seg_ids]
+    dt12 = d12[seg_ids]
+    t2 = t1 + dt12
+    dt23 = d23[seg_ids]
+    t3 = t2 + dt23
+    t = t1 + us * dt12
+
+    w1 = ((t1 - t) / t1)[:, None]
+    a1 = w1 * P0 + (1.0 - w1) * P1
+    w2 = ((t2 - t) / dt12)[:, None]
+    a2 = w2 * P1 + (1.0 - w2) * P2
+    w3 = ((t3 - t) / dt23)[:, None]
+    a3 = w3 * P2 + (1.0 - w3) * P3
+
+    wb1 = ((t2 - t) / t2)[:, None]
+    b1 = wb1 * a1 + (1.0 - wb1) * a2
+    wb2 = ((t3 - t) / (t3 - t1))[:, None]
+    b2 = wb2 * a2 + (1.0 - wb2) * a3
+
+    pts = w2 * b1 + (1.0 - w2) * b2
+    rbr_d = node_dists[seg_ids] + us * (
+        node_dists[seg_ids + 1] - node_dists[seg_ids]
+    )
+    prefix = np.concatenate(
+        [
+            np.zeros(1, dtype=np.float64),
+            np.cumsum(np.linalg.norm(pts[1:] - pts[:-1], axis=1)),
+        ]
+    )
+    return _DrivelineCurve(pts, prefix, rbr_d)
+
+
+def _measure_beamng_three_point(
+    p1: np.ndarray,
+    p2: np.ndarray,
+    p3: np.ndarray,
+) -> tuple[int, float | None, float]:
+    """Match BeamNG geoPacenotes.lua direction (crossZ) and 3-point circle diameter."""
+    v1 = p2 - p1
+    v2 = p3 - p2
+    cross_z = float(v1[0] * v2[1] - v1[1] * v2[0])
+    direction = -1 if cross_z >= 0.0 else 1
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    x3, y3 = float(p3[0]), float(p3[1])
+    denom = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2))
+    if abs(denom) < 1e-10:
+        return direction, None, cross_z
+    sq1 = x1 * x1 + y1 * y1
+    sq2 = x2 * x2 + y2 * y2
+    sq3 = x3 * x3 + y3 * y3
+    ux = (sq1 * (y2 - y3) + sq2 * (y3 - y1) + sq3 * (y1 - y2)) / denom
+    uy = (sq1 * (x3 - x2) + sq2 * (x1 - x3) + sq3 * (x2 - x1)) / denom
+    return direction, 2.0 * math.hypot(ux - x1, uy - y1), cross_z
+
+
+def _beamng_diameter_grade(diameter: float) -> int:
+    if diameter < 35.0:
+        return 1
+    if diameter < 65.0:
+        return 2
+    if diameter < 116.0:
+        return 3
+    if diameter < 190.0:
+        return 4
+    if diameter < 260.0:
+        return 5
+    return 6
+
+
+def _fit_corner_on_spline(
+    curve: _DrivelineCurve,
+    note_d: float,
+    rbr_dir: int,
+    nominal_len: float,
+    descriptor: str | None,
+    call_name: str,
+    length_mode: str | None,
+    distance_marker: float | None,
+    min_cs: float,
+    max_cs: float,
+    next_corner_d: float,
+    finish_d: float,
+) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+    base = call_name.split()[0] if call_name else ""
+    diam_target = None if descriptor else _CORNER_TARGET_DIAMETER.get(base)
+    pref_len = nominal_len
+    if length_mode == "shorter":
+        pref_len = min(nominal_len, 22.0)
+    elif length_mode == "longer":
+        pref_len = max(nominal_len * 1.35, 55.0)
+
+    def eval_span(
+        cs_d: float,
+        ce_d: float,
+    ) -> tuple[float, float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        if ce_d <= cs_d + 2.0:
+            return None
+        i1, s1 = curve.rbr_d_to_arc_index(cs_d)
+        i2, s2 = curve.rbr_d_to_arc_index(ce_d)
+        # Require >= 4 focus points (i2 - i1 >= 2) to stay safely above BeamNG's >= 3 floor.
+        if i2 - i1 < 2 or s2 - s1 < 4.5:
+            return None
+        p1, t1 = curve.sample_at_arc(s1)
+        p2, _ = curve.sample_at_arc(0.5 * (s1 + s2))
+        p3, t3 = curve.sample_at_arc(s2)
+        bdir, diam, cross_z = _measure_beamng_three_point(p1, p2, p3)
+        if bdir != rbr_dir or diam is None:
+            return None
+        chord = float(np.linalg.norm(p3[:2] - p1[:2]))
+        if chord < 1e-4:
+            return None
+        sagitta = abs(cross_z) / chord
+        return diam, sagitta, s2 - s1, p1, t1, p3, t3
+
+    def score_candidate(
+        cs_d: float,
+        ce_d: float,
+        diam: float,
+        sagitta: float,
+        arc_m: float,
+    ) -> float:
+        shift = cs_d - note_d
+        shift_pen = (
+            0.0
+            if abs(shift) < 0.2
+            else (2.5 + abs(shift) * (0.20 if shift < 0 else 0.28))
+        )
+        diam_pen = 0.0
+        if diam_target is not None:
+            dlo, dhi, dmid = diam_target
+            if diam < dlo:
+                diam_pen = (dlo / max(diam, 1.0) - 1.0) * 12.0
+            elif diam > dhi:
+                diam_pen = (diam / dhi - 1.0) * 12.0
+            else:
+                diam_pen = abs(math.log(diam / dmid)) * 0.8
+
+        len_pen = 0.0
+        if not descriptor:
+            grade = _beamng_diameter_grade(diam)
+            s_max, std_max, hl_max, _l_max = _BEAMNG_LENGTH_BUCKETS[grade]
+            if length_mode is None:
+                if arc_m < s_max:
+                    len_pen = 4.5 + (s_max - arc_m) / s_max * 3.0
+                elif arc_m >= hl_max:
+                    len_pen = 1.5 + (arc_m - hl_max) / hl_max * 2.0
+                elif arc_m >= std_max:
+                    len_pen = 0.4
+            elif length_mode == "shorter":
+                if arc_m >= std_max:
+                    len_pen = 4.0 + (arc_m - std_max) / std_max * 3.0
+            elif length_mode == "longer":
+                if arc_m < s_max:
+                    len_pen = 6.0
+                elif arc_m < std_max:
+                    len_pen = 3.0
+        else:
+            len_pen = abs(arc_m - pref_len) / max(pref_len, 20.0) * 0.6
+
+        sag_pen = 2.5 if sagitta < 0.02 else (0.5 if sagitta < 0.08 else 0.0)
+        over_pen = max(0.0, ce_d - (next_corner_d - 1.0)) * 1.5
+        dm_bonus = (
+            -1.2
+            if distance_marker is not None and abs(ce_d - distance_marker) < 0.25
+            else 0.0
+        )
+        return shift_pen + diam_pen + len_pen + sag_pen + over_pen + dm_bonus
+
+    # Tier 0: Preserve authored distance_marker whenever [note_d, distance_marker]
+    # already curves cleanly in rbr_dir with >= 4 focus points.
+    if distance_marker is not None and distance_marker - note_d >= 6.0:
+        res = eval_span(note_d, distance_marker)
+        if res is not None:
+            _diam, sagitta, _arc_m, p1, t1, p3, t3 = res
+            if sagitta >= 0.015:
+                return note_d, distance_marker, p1, t1, p3, t3, "ce"
+
+    spline_end = float(curve.rbr_d[-1])
+
+    def search_tier(
+        cs_list: list[float],
+        max_ce_cap: float,
+        *,
+        keep_dm_ce: bool = False,
+        allow_past_finish: bool = False,
+    ) -> tuple[float, float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str] | None:
+        best = None
+        ce_limit = min(max_ce_cap, spline_end if allow_past_finish else finish_d)
+        cs_finish_limit = finish_d - (1.0 if allow_past_finish else 4.5)
+        for cs_c in cs_list:
+            if (
+                cs_c < min_cs
+                or cs_c > max_cs
+                or cs_c >= cs_finish_limit
+                or cs_c >= spline_end - 4.5
+            ):
+                continue
+            if keep_dm_ce and distance_marker is not None:
+                ce_c = distance_marker
+                if ce_c > cs_c + 4.5:
+                    res = eval_span(cs_c, ce_c)
+                    if res is not None:
+                        diam, sagitta, arc_m, p1, t1, p3, t3 = res
+                        sc = score_candidate(cs_c, ce_c, diam, sagitta, arc_m)
+                        if best is None or sc < best[0]:
+                            best = (sc, cs_c, ce_c, p1, t1, p3, t3, "ce")
+                continue
+
+            max_avail = (
+                min(ce_limit, cs_c + max(pref_len * 2.0, 90.0)) - cs_c
+            )
+            if max_avail < 4.5:
+                continue
+            cand_spans = [s for s in _CORNER_CANDIDATE_SPANS if s <= max_avail]
+            if pref_len <= max_avail:
+                cand_spans.append(pref_len)
+            if nominal_len <= max_avail:
+                cand_spans.append(nominal_len)
+            if (
+                distance_marker is not None
+                and cs_c + 4.5 <= distance_marker <= cs_c + max_avail
+            ):
+                cand_spans.append(distance_marker - cs_c)
+            cand_spans.append(max_avail)
+            for span in cand_spans:
+                ce_c = cs_c + span
+                res = eval_span(cs_c, ce_c)
+                if res is None:
+                    continue
+                diam, sagitta, arc_m, p1, t1, p3, t3 = res
+                sc = score_candidate(cs_c, ce_c, diam, sagitta, arc_m)
+                if best is None or sc < best[0]:
+                    dm_wp = "ce"
+                    if distance_marker is not None:
+                        if ce_c >= max_cs or abs(cs_c - distance_marker) <= abs(
+                            ce_c - distance_marker
+                        ):
+                            dm_wp = "cs"
+                    best = (sc, cs_c, ce_c, p1, t1, p3, t3, dm_wp)
+        return best
+
+    # Tier 1: Keep cs == note_d (zero trigger shift) and ce before next_corner_d.
+    next_corner_cap = (
+        next_corner_d - 1.0 if next_corner_d < finish_d else finish_d
+    )
+    cap_local = min(finish_d, max(next_corner_cap, note_d + 7.5))
+    b_zero = search_tier([note_d], cap_local)
+    if b_zero is not None:
+        return b_zero[1], b_zero[2], b_zero[3], b_zero[4], b_zero[5], b_zero[6], b_zero[7]
+
+    # Tier 2: Keep ce == distance_marker with small backward cs shift.
+    b_dm = None
+    if distance_marker is not None and distance_marker - min_cs >= 6.0:
+        b_dm = search_tier(
+            [note_d - 6, note_d - 12, note_d - 18, note_d - 24, note_d + 4],
+            finish_d,
+            keep_dm_ce=True,
+        )
+        if b_dm is not None:
+            return b_dm[1], b_dm[2], b_dm[3], b_dm[4], b_dm[5], b_dm[6], b_dm[7]
+
+    # Tier 3: Local shift around note_d (-30..+18m), plus note_d itself when stacked
+    # neighbors pin cs and Tier 1's next_corner_cap was too tight to reach the bend.
+    local_cs = [note_d, *(note_d + s for s in (-6, -12, -18, -24, -30, 6, 12, 18))]
+    cap2 = min(
+        finish_d,
+        max(next_corner_d + 20.0, note_d + max(pref_len * 1.4, 65.0)),
+    )
+    b_loc = search_tier(local_cs, cap2)
+    if b_loc is not None:
+        return b_loc[1], b_loc[2], b_loc[3], b_loc[4], b_loc[5], b_loc[6], b_loc[7]
+
+    # Tier 4: Wide shift (and ce allowed past flying finish onto the stop-control
+    # spline) only when nothing local curved in rbr_dir.
+    wide_cs = [note_d, *(note_d + s for s in (25, 34, 44, 54, 64, -38, -46, -54))]
+    cap3 = min(spline_end, note_d + 120.0)
+    b_wide = search_tier(wide_cs, cap3, allow_past_finish=True)
+    if b_wide is not None:
+        return b_wide[1], b_wide[2], b_wide[3], b_wide[4], b_wide[5], b_wide[6], b_wide[7]
+
+    # Fallback: guarantee >= 3 BeamNG focus points so the corner is never dropped.
+    i1, s1 = curve.rbr_d_to_arc_index(note_d)
+    i2 = min(len(curve.div_pts) - 1, i1 + 3)
+    s2 = max(float(curve.prefix[i2]), min(float(curve.prefix[-1]), s1 + 8.0))
+    ce_fb = min(finish_d, max(note_d + 5.0, float(curve.rbr_d[i2]) + 1.0))
+    p1, t1 = curve.sample_at_arc(s1)
+    p3, t3 = curve.sample_at_arc(s2)
+    dm_wp = (
+        "cs"
+        if (
+            distance_marker is not None
+            and abs(note_d - distance_marker) <= abs(ce_fb - distance_marker)
+        )
+        else "ce"
+    )
+    return note_d, ce_fb, p1, t1, p3, t3, dm_wp
 
 
 def _corner_end_distance(
@@ -2641,10 +3163,14 @@ def _notebook_pacenote(
     attached_fixed_corner_flags: int = 0,
     attached_modifiers: tuple[str, ...] = (),
     transferred_fixed_corner_flags: int = 0,
+    consumed_call_flags: int = 0,
     catalog: PacenoteCatalog,
+    spline_curve: _DrivelineCurve | None = None,
+    min_cs_distance: float | None = None,
+    max_cs_distance: float | None = None,
+    next_corner_distance: float | None = None,
+    finish_distance: float | None = None,
 ) -> tuple[dict[str, object], tuple[str, ...], int, tuple[str, ...]]:
-    start_pos, start_normal = project_route(route, start_distance)
-    end_pos, end_normal = project_route(route, end_distance)
     source_fixed_corner_flags = (
         note.flag & _fixed_corner_flag_mask(catalog)
         if not definition.is_corner
@@ -2654,6 +3180,7 @@ def _notebook_pacenote(
         note.flag
         & ~transferred_fixed_corner_flags
         & ~source_fixed_corner_flags
+        & ~consumed_call_flags
     ) | attached_fixed_corner_flags
     structured, inferred, unknown_bits, dropped = _structured_items(
         definition,
@@ -2668,51 +3195,125 @@ def _notebook_pacenote(
         dropped_flag_modifiers=catalog.dropped_flag_modifiers,
         corner_flag_effects=catalog.corner_flag_effects,
     )
+    distance_measure_wp = "ce"
+    placed_start_distance = start_distance
+    placed_end_distance = end_distance
+    if (
+        definition.is_corner
+        and definition.direction != 0
+        and spline_curve is not None
+        and finish_distance is not None
+    ):
+        corner_item = structured["items"]["4"]
+        descriptor = (
+            str(corner_item["descriptor"])
+            if isinstance(corner_item, dict) and corner_item.get("descriptor")
+            else None
+        )
+        length_mode = (
+            str(corner_item["lengthMode"])
+            if isinstance(corner_item, dict) and corner_item.get("lengthMode")
+            else None
+        )
+        eff_min_cs = (
+            min(note.distance, min_cs_distance)
+            if min_cs_distance is not None
+            else start_distance
+        )
+        eff_max_cs = (
+            max(note.distance, max_cs_distance)
+            if max_cs_distance is not None
+            else finish_distance
+        )
+        (
+            placed_start_distance,
+            placed_end_distance,
+            start_pos,
+            start_normal,
+            end_pos,
+            end_normal,
+            distance_measure_wp,
+        ) = _fit_corner_on_spline(
+            spline_curve,
+            note.distance,
+            definition.direction,
+            definition.nominal_length,
+            descriptor,
+            definition.name,
+            length_mode,
+            distance_marker,
+            eff_min_cs,
+            eff_max_cs,
+            next_corner_distance if next_corner_distance is not None else finish_distance,
+            finish_distance,
+        )
+    else:
+        if (
+            distance_marker is not None
+            and abs(distance_marker - start_distance) < 1e-6
+        ):
+            placed_end_distance = (
+                min(start_distance + 2.0, finish_distance)
+                if finish_distance is not None
+                else start_distance + 2.0
+            )
+            distance_measure_wp = "cs"
+        start_pos, start_normal = project_route(route, start_distance)
+        end_pos, end_normal = project_route(route, placed_end_distance)
     old_id = index * 3 + 1
     metadata = {
         "rbrNoteType": note.note_type,
         "rbrDistance": note.distance,
-        "rbrEndDistance": end_distance,
+        "rbrEndDistance": placed_end_distance,
         "rbrFlag": note.flag,
         "rbrCall": definition.name,
         "rbrCustom": definition.custom,
         "rbrInferredModifiers": list(inferred),
     }
+    if abs(placed_start_distance - note.distance) > 1e-6:
+        metadata["rbrStartDistance"] = placed_start_distance
     if note.flag & NO_LINK_OR_STICKY_FLAG_MASK:
         metadata["rbrNoLink"] = True
     sound_index = _explicit_sound_index(note.flag)
     if sound_index is not None:
         metadata["rbrSoundIndex"] = sound_index
+    extended_note_id = _extended_note_id(note.flag)
+    if extended_note_id is not None:
+        metadata["rbrExtendedNoteId"] = extended_note_id
     if distance_marker is not None:
         metadata["rbrDistanceMarker"] = distance_marker
+    pacenote_payload: dict[str, object] = {
+        "audioMode": 1,
+        "distanceBeforeModifier": False,
+        "ignoreDistanceCalls": (
+            note.note_type == FINISH_NOTE_ID or distance_marker is None
+        ),
+        "includeLinkWord": note.note_type != FINISH_NOTE_ID,
+        "isolate": False,
+        "metadata": metadata,
+        "name": f"RBR {index + 1}: {definition.name}",
+        "oldId": old_id,
+        "pacenoteWaypoints": [
+            _waypoint(old_id + 1, "cornerStart", start_pos, start_normal),
+            _waypoint(old_id + 2, "cornerEnd", end_pos, end_normal),
+        ],
+        "pk": hashlib.sha1(
+            f"{index}/{note.note_type}/{note.distance:.6f}/{note.flag}".encode()
+        ).hexdigest()[:8],
+        "slowCorner": bool(
+            definition.is_corner
+            and definition.descriptor
+            in {"hairpin", "openHairpin", "tightHairpin", "square"}
+        ),
+        "slowCornerReleaseType": 30,
+        "structured": structured,
+        "todo": False,
+        "triggerType": 15 if index == 0 else 1,
+    }
+    if distance_marker is not None and distance_measure_wp == "cs":
+        pacenote_payload["distanceMeasureWaypoint"] = "cs"
     return (
-        {
-            "audioMode": 1,
-            "distanceBeforeModifier": False,
-            "ignoreDistanceCalls": (
-                note.note_type == FINISH_NOTE_ID or distance_marker is None
-            ),
-            "includeLinkWord": note.note_type != FINISH_NOTE_ID,
-            "isolate": False,
-            "metadata": metadata,
-            "name": f"RBR {index + 1}: {definition.name}",
-            "oldId": old_id,
-            "pacenoteWaypoints": [
-                _waypoint(old_id + 1, "cornerStart", start_pos, start_normal),
-                _waypoint(old_id + 2, "cornerEnd", end_pos, end_normal),
-            ],
-            "pk": hashlib.sha1(
-                f"{index}/{note.note_type}/{note.distance:.6f}/{note.flag}".encode()
-            ).hexdigest()[:8],
-            "slowCorner": bool(
-                definition.is_corner
-                and definition.descriptor in {"hairpin", "square"}
-            ),
-            "slowCornerReleaseType": 30,
-            "structured": structured,
-            "todo": False,
-            "triggerType": 15 if index == 0 else 1,
-        },
+        pacenote_payload,
         inferred,
         unknown_bits,
         dropped,
@@ -2722,10 +3323,12 @@ def _notebook_pacenote(
 def _start_distance_only_pacenote(
     index: int,
     start_distance: float,
+    end_distance: float,
     route: list[tuple[np.ndarray, np.ndarray, float]],
     marker_source_indexes: list[int],
 ) -> dict[str, object]:
     start_pos, start_normal = project_route(route, start_distance)
+    end_pos, end_normal = project_route(route, end_distance)
     source_indexes = sorted(marker_source_indexes)
     source_index_text = ",".join(str(source_index) for source_index in source_indexes)
     old_id = index * 3 + 1
@@ -2738,7 +3341,7 @@ def _start_distance_only_pacenote(
         "metadata": {
             "rbrDistance": start_distance,
             "rbrDistanceOnly": True,
-            "rbrEndDistance": start_distance,
+            "rbrEndDistance": end_distance,
             "rbrInitialDistanceMarkerSourceIndexes": source_indexes,
             "rbrSourceIndexes": source_indexes,
         },
@@ -2746,7 +3349,7 @@ def _start_distance_only_pacenote(
         "oldId": old_id,
         "pacenoteWaypoints": [
             _waypoint(old_id + 1, "cornerStart", start_pos, start_normal),
-            _waypoint(old_id + 2, "cornerEnd", start_pos, start_normal),
+            _waypoint(old_id + 2, "cornerEnd", end_pos, end_normal),
         ],
         "pk": hashlib.sha1(
             f"start-distance/{start_distance:.6f}/{source_index_text}".encode()
@@ -2769,7 +3372,7 @@ def _spline(
     stop_distance: float,
     extra_distances: list[float],
     surface: str,
-) -> dict[str, object]:
+) -> tuple[dict[str, object], np.ndarray, np.ndarray]:
     spline_start = max(route[0][2], start_distance)
     spline_end = min(
         route[-1][2],
@@ -2786,37 +3389,44 @@ def _spline(
     for _position, _direction, distance in route:
         if spline_start < distance < spline_end:
             distances.append(distance)
+    unique_distances = sorted(set(round(value, 4) for value in distances))
     projected = [
         project_route(route, distance)
-        for distance in sorted(set(round(value, 4) for value in distances))
+        for distance in unique_distances
     ]
-    return {
-        "name": "RBR driveline",
-        "version": 1,
-        "isLoop": False,
-        "nodes": [
-            [float(value) for value in position]
-            for position, _direction in projected
-        ],
-        "nmls": [
-            [float(value) for value in direction]
-            for _position, direction in projected
-        ],
-        "properties": {
-            "liaisonAllocatedTimeMins": 5,
-            "speedLimitKph": 100,
-            "useRaycast": False,
-            "vertRayRaise": 2,
+    nodes_array = np.asarray(
+        [position for position, _direction in projected],
+        dtype=np.float64,
+    )
+    dists_array = np.asarray(unique_distances, dtype=np.float64)
+    return (
+        {
+            "name": "RBR driveline",
+            "version": 1,
+            "isLoop": False,
+            "nodes": [
+                [float(value) for value in position]
+                for position, _direction in projected
+            ],
+            "nmls": [[0.0, 0.0, 1.0] for _ in projected],
+            "properties": {
+                "liaisonAllocatedTimeMins": 5,
+                "speedLimitKph": 100,
+                "useRaycast": False,
+                "vertRayRaise": 2,
+            },
+            "stats": {
+                "raceDistanceKms": round(
+                    max(0, finish_distance - start_distance) / 1000,
+                    3,
+                ),
+                "surfacePercentages": {surface: 100},
+            },
+            "widths": [10] * len(projected),
         },
-        "stats": {
-            "raceDistanceKms": round(
-                max(0, finish_distance - start_distance) / 1000,
-                3,
-            ),
-            "surfacePercentages": {surface: 100},
-        },
-        "widths": [10] * len(projected),
-    }
+        nodes_array,
+        dists_array,
+    )
 
 
 def build_rally_notebook(
@@ -2958,22 +3568,43 @@ def build_rally_notebook(
         elif (
             note.note_type not in TIMING_NOTE_IDS
             and (definition is None or definition.corner_modifier is None)
+            and not (
+                _is_hairpin_tight_modifier(definition)
+                and previous_content_note is not None
+                and (
+                    (
+                        prev_def := catalog.definitions.get(
+                            previous_content_note.note_type
+                        )
+                    )
+                    is not None
+                    and prev_def.descriptor == "hairpin"
+                )
+            )
         ):
             previous_content_note = note
             distance_marker_barrier = None
+    consumed_call_flags: dict[int, int] = {}
     for note in source_notes:
         definition = catalog.definitions.get(note.note_type)
         if note.note_type == DISTANCE_MARKER_NOTE_ID or (
             definition is not None and definition.corner_modifier is not None
-        ):
+        ) or _is_hairpin_tight_modifier(definition):
             continue
         if definition is None:
             unknown_ids[note.note_type] += 1
             unknown_notes.append(note)
             ignored_reasons[id(note)].append("no matching definition")
         elif definition.spoken:
-            if long_modifier := _long_call_modifier(definition, note.flag, catalog):
-                definition = replace(definition, modifier=long_modifier)
+            extended_id = _extended_note_id(note.flag)
+            if extended_id is not None and extended_id != note.note_type:
+                extended_definition = catalog.definitions.get(extended_id)
+                if extended_definition is not None and extended_definition.spoken:
+                    definition = extended_definition
+            if upgraded := _flag_call_modifier(definition, note.flag, catalog):
+                upgraded_modifier, consumed_bit = upgraded
+                definition = replace(definition, modifier=upgraded_modifier)
+                consumed_call_flags[id(note)] = consumed_bit
             convertible.append((note, definition))
         elif definition.custom:
             unsupported_custom_notes.append((note, definition))
@@ -3001,10 +3632,11 @@ def build_rally_notebook(
         definition = catalog.definitions.get(note.note_type)
         if definition is None or definition.is_corner:
             return 0
-        fixed_flags = note.flag & fixed_corner_flag_mask
-        if _long_call_modifier(definition, note.flag, catalog):
-            fixed_flags &= ~LONG_FLAG_MASK
-        return fixed_flags
+        return (
+            note.flag
+            & fixed_corner_flag_mask
+            & ~consumed_call_flags.get(id(note), 0)
+        )
 
     def needs_corner(note: Pacenote) -> bool | None:
         control = plugin_controls.get(id(note))
@@ -3027,19 +3659,38 @@ def build_rally_notebook(
         phrase: list[Pacenote],
         position: int,
         corner_only: bool,
+        *,
+        hairpin_only: bool = False,
     ) -> Pacenote | None:
         def is_target(note: Pacenote) -> bool:
             definition = convertible_definitions.get(id(note))
-            return definition is not None and (definition.is_corner or not corner_only)
+            if definition is None:
+                return False
+            if hairpin_only:
+                return definition.is_corner and definition.descriptor == "hairpin"
+            return definition.is_corner or not corner_only
 
-        before = (note for note in reversed(phrase[:position]) if is_target(note))
-        after = (note for note in phrase[position + 1:] if is_target(note))
-        return next(before, None) or next(after, None)
+        modifier_distance = phrase[position].distance
+        before_target = next(
+            (note for note in reversed(phrase[:position]) if is_target(note)),
+            None,
+        )
+        after_target = next(
+            (note for note in phrase[position + 1:] if is_target(note)),
+            None,
+        )
+        if before_target is not None and after_target is not None:
+            gap_before = modifier_distance - before_target.distance
+            gap_after = after_target.distance - modifier_distance
+            if gap_before > 15.0 and gap_after < gap_before:
+                return after_target
+        return before_target or after_target
 
     # A standalone modifier belongs to the call before it in the same spoken
     # phrase, else the first one after it; distance calls and link words
     # separate phrases.
     standalone_modifier_targets: dict[int, Pacenote | None] = {}
+    hairpin_tight_targets: dict[int, Pacenote | None] = {}
     phrase: list[Pacenote] = []
     for note in (*candidate_notes, None):
         if note is not None and not is_phrase_boundary(note):
@@ -3053,9 +3704,32 @@ def build_rally_notebook(
                     position,
                     corner_only,
                 )
+            elif _is_hairpin_tight_modifier(
+                catalog.definitions.get(modifier_note.note_type)
+            ):
+                hairpin_tight_targets[id(modifier_note)] = phrase_target(
+                    phrase,
+                    position,
+                    True,
+                    hairpin_only=True,
+                )
         phrase = []
     for note in source_notes:
         definition = catalog.definitions.get(note.note_type)
+        if _is_hairpin_tight_modifier(definition):
+            target = hairpin_tight_targets.get(id(note))
+            if target is None:
+                unsupported_custom_notes.append((note, definition))
+                ignored_reasons[id(note)].append("no BeamNG mapping")
+                continue
+            index = convertible_indexes[id(target)]
+            target_note, target_definition = convertible[index]
+            convertible[index] = (
+                target_note,
+                replace(target_definition, descriptor="tightHairpin"),
+            )
+            attached_corner_modifiers[id(note)] = source_indices[id(target)]
+            continue
         if definition is None or definition.corner_modifier is None:
             continue
         target = standalone_modifier_targets.get(id(note))
@@ -3132,6 +3806,8 @@ def build_rally_notebook(
                     )
                 else:
                     attach_fixed_corner_flags(note, fixed_flags, target)
+            if is_phrase_boundary(note):
+                previous_convertible_corner = None
             continue
         if source_rally_finished:
             if fixed_flags:
@@ -3148,17 +3824,18 @@ def build_rally_notebook(
         ):
             previous_convertible_corner = note
             continue
-        if not fixed_flags:
-            continue
-        if previous_convertible_corner is None:
-            mark_unattached_fixed_corner_flags(
-                note,
-                fixed_flags,
-                "no preceding BeamNG corner for "
-                + ", ".join(_fixed_corner_flag_names(fixed_flags)),
-            )
-        else:
-            attach_fixed_corner_flags(note, fixed_flags, previous_convertible_corner)
+        if fixed_flags:
+            if previous_convertible_corner is None:
+                mark_unattached_fixed_corner_flags(
+                    note,
+                    fixed_flags,
+                    "no preceding BeamNG corner for "
+                    + ", ".join(_fixed_corner_flag_names(fixed_flags)),
+                )
+            else:
+                attach_fixed_corner_flags(note, fixed_flags, previous_convertible_corner)
+        if note.note_type == DISTANCE_MARKER_NOTE_ID:
+            previous_convertible_corner = None
     attached_plugin_control_modifiers: dict[int, int] = {}
     plugin_control_modifier_sources_by_target: dict[
         int, list[dict[str, object]]
@@ -3294,10 +3971,14 @@ def build_rally_notebook(
             )
     notebook_notes: list[dict[str, object]] = []
     if initial_distance_marker_notes:
+        initial_marker_end_distance = max(
+            marker.distance for marker in initial_distance_marker_notes
+        )
         notebook_notes.append(
             _start_distance_only_pacenote(
                 0,
                 start_distance,
+                initial_marker_end_distance,
                 route,
                 [
                     source_indices[id(marker)]
@@ -3311,6 +3992,16 @@ def build_rally_notebook(
     dropped_modifier_notes: dict[tuple[str, int], list[Pacenote]] = defaultdict(list)
     custom_count = 0
     distance_marker_count = 0
+    spline, spline_nodes, spline_dists = _spline(
+        route,
+        start_distance,
+        finish_distance,
+        stop_distance,
+        [],
+        stage.metadata.physics,
+    )
+    spline_curve = _build_driveline_curve(spline_nodes, spline_dists)
+    prev_placed_cs = start_distance
     # RBR puts calls such as "keep in" or "slippy" just after the corner they
     # follow; only the next corner limits a corner's end.
     next_corner_distances: list[float] = []
@@ -3330,7 +4021,7 @@ def build_rally_notebook(
         distance_marker_note = distance_marker_notes.get(id(note))
         if not (
             distance_marker is not None
-            and note.distance < distance_marker < next_distance
+            and note.distance <= distance_marker < next_distance
         ):
             if distance_marker is not None:
                 unconvertible_distance_markers[
@@ -3355,7 +4046,11 @@ def build_rally_notebook(
                     finish_distance,
                 )
                 if definition.is_corner
-                else min(note.distance + 2, finish_distance)
+                else min(
+                    note.distance + 2,
+                    max(note.distance, next_distance),
+                    finish_distance,
+                )
             )
         transferred_fixed_corner_flags = attached_fixed_corner_flags.get(
             id(note),
@@ -3371,6 +4066,12 @@ def build_rally_notebook(
                 [],
             )
         )
+        min_cs = max(prev_placed_cs + 0.25, start_distance) if index > 0 else start_distance
+        max_cs = (
+            next_distance - 0.25
+            if next_distance > note.distance + 0.5
+            else note.distance
+        )
         value, inferred, unknown, dropped = _notebook_pacenote(
             index + notebook_index_offset,
             note,
@@ -3384,7 +4085,22 @@ def build_rally_notebook(
             ),
             attached_modifiers=attached_plugin_control_modifiers_for_target,
             transferred_fixed_corner_flags=transferred_fixed_corner_flags,
+            consumed_call_flags=consumed_call_flags.get(id(note), 0),
             catalog=catalog,
+            spline_curve=spline_curve,
+            min_cs_distance=min_cs,
+            max_cs_distance=max_cs,
+            next_corner_distance=next_corner_distances[index],
+            finish_distance=finish_distance,
+        )
+        prev_placed_cs = max(
+            prev_placed_cs,
+            float(
+                value["metadata"].get(
+                    "rbrStartDistance",
+                    value["metadata"]["rbrDistance"],
+                )
+            ),
         )
         if fixed_corner_flag_sources_by_target.get(id(note)):
             value["metadata"]["rbrAttachedFixedCornerModifiers"] = (
@@ -3427,22 +4143,68 @@ def build_rally_notebook(
             source_issues[id(note)].append(
                 f"unknown RBR flag bits {hex(bit)}"
             )
+    if initial_distance_marker_notes and len(notebook_notes) >= 2:
+        start_end = float(notebook_notes[0]["metadata"]["rbrEndDistance"])
+        first_start = float(
+            notebook_notes[1]["metadata"].get(
+                "rbrStartDistance",
+                notebook_notes[1]["metadata"]["rbrDistance"],
+            )
+        )
+        if route_distance(route, start_end, first_start) < 40.0:
+            # Avoid prepending "into"/"and" onto the very first note at the start line.
+            notebook_notes[1]["includeLinkWord"] = False
     for pacenote, next_pacenote in zip(
         notebook_notes,
         notebook_notes[1:],
     ):
+        next_start = float(
+            next_pacenote["metadata"].get(
+                "rbrStartDistance",
+                next_pacenote["metadata"]["rbrDistance"],
+            )
+        )
+        if (
+            pacenote["ignoreDistanceCalls"]
+            and pacenote["metadata"].get("rbrNoteType") != FINISH_NOTE_ID
+            and next_pacenote["metadata"].get("rbrNoteType") != FINISH_NOTE_ID
+            and any(
+                ctrl.get("kind") in {"INTO", "AND", "ONTO"}
+                for ctrl in next_pacenote["metadata"].get(
+                    "rbrPluginControlsBefore",
+                    (),
+                )
+            )
+        ):
+            ce_dist = float(pacenote["metadata"]["rbrEndDistance"])
+            cs_dist = float(
+                pacenote["metadata"].get(
+                    "rbrStartDistance",
+                    pacenote["metadata"]["rbrDistance"],
+                )
+            )
+            ce_gap = route_distance(route, ce_dist, next_start)
+            if 5.0 <= ce_gap < 40.0:
+                pacenote["ignoreDistanceCalls"] = False
+            elif ce_gap < 5.0:
+                cs_gap = route_distance(route, cs_dist, next_start)
+                if 5.0 <= cs_gap < 40.0:
+                    pacenote["distanceMeasureWaypoint"] = "cs"
+                    pacenote["ignoreDistanceCalls"] = False
         if pacenote["ignoreDistanceCalls"]:
             continue
-        source_distance = max(
-            0.0,
-            float(next_pacenote["metadata"]["rbrDistance"])
-            - float(pacenote["metadata"]["rbrEndDistance"]),
+        measure_start = (
+            float(
+                pacenote["metadata"].get(
+                    "rbrStartDistance",
+                    pacenote["metadata"]["rbrDistance"],
+                )
+            )
+            if pacenote.get("distanceMeasureWaypoint") == "cs"
+            else float(pacenote["metadata"]["rbrEndDistance"])
         )
-        distance = route_distance(
-            route,
-            float(pacenote["metadata"]["rbrEndDistance"]),
-            float(next_pacenote["metadata"]["rbrDistance"]),
-        )
+        source_distance = max(0.0, next_start - measure_start)
+        distance = route_distance(route, measure_start, next_start)
         pacenote["metadata"]["rbrDistanceAfter"] = source_distance
         pacenote["metadata"]["beamngInferredDistanceAfter"] = distance
     timestamp = int(time.time())
@@ -3619,14 +4381,7 @@ def build_rally_notebook(
     )
     return RallyNotebookResult(
         notebook,
-        _spline(
-            route,
-            start_distance,
-            finish_distance,
-            stop_distance,
-            [note.distance for note, _definition in convertible],
-            stage.metadata.physics,
-        ),
+        spline,
         stats,
         tuple(warnings),
         log_lines,

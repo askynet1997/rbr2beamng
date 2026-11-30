@@ -1940,6 +1940,8 @@ class ThinWallTemplate:
 
 _GRID_MEMBER_CHUNK_COLUMNS = 1 << 18
 _THIN_WALL_PAIR_CHUNK = 1 << 20
+_THIN_WALL_THICKNESS = 0.5
+_THIN_WALL_PLANAR_ALIGNMENT = 0.94
 
 
 def _chunk_bounds(sizes: np.ndarray, limit: int) -> list[tuple[int, int]]:
@@ -2331,6 +2333,67 @@ def detect_thin_wall_shells(
             * 0.5
         )
     kept = ~((extents < 0.25) | (extents > 5.0) | (paired_areas < 0.2))
+    # Exclude narrow multi-faced posts/trunks/poles whose cross-section cannot
+    # absorb inward extrusion without inverting.
+    pair_normals = normals[pair_array[pair_order, 0]]
+    normal_cov = np.add.reduceat(
+        pair_normals[:, :, None] * pair_normals[:, None, :],
+        pair_starts[:-1],
+        axis=0,
+    )
+    _, normal_axes = np.linalg.eigh(normal_cov)
+    min_alignment = np.minimum.reduceat(
+        np.abs(
+            np.einsum(
+                "ij,ij->i",
+                pair_normals,
+                np.repeat(normal_axes[:, :, 2], np.diff(pair_starts), axis=0),
+            )
+        ),
+        pair_starts[:-1],
+    )
+    non_planar = kept & (min_alignment < _THIN_WALL_PLANAR_ALIGNMENT)
+    narrow_candidates = np.flatnonzero(non_planar)
+    if len(narrow_candidates):
+        candidate_face_mask = non_planar[face_components]
+        vert_components = np.repeat(face_components[candidate_face_mask], 3)
+        vert_indices = faces[face_values[candidate_face_mask]].reshape(-1)
+        vert_order = np.lexsort((vert_indices, vert_components))
+        vert_components = vert_components[vert_order]
+        vert_indices = vert_indices[vert_order]
+        vert_distinct = np.concatenate(
+            (
+                [True],
+                (vert_components[1:] != vert_components[:-1])
+                | (vert_indices[1:] != vert_indices[:-1]),
+            )
+        )
+        vert_components = vert_components[vert_distinct]
+        vert_indices = vert_indices[vert_distinct]
+        vert_starts = np.searchsorted(vert_components, narrow_candidates)
+        vert_counts = np.diff(np.append(vert_starts, len(vert_indices)))
+        pts = vertices[vert_indices]
+        means = np.add.reduceat(pts, vert_starts, axis=0) / vert_counts[:, None]
+        centered = pts - np.repeat(means, vert_counts, axis=0)
+        cov = np.add.reduceat(
+            centered[:, :, None] * centered[:, None, :],
+            vert_starts,
+            axis=0,
+        )
+        _, axes = np.linalg.eigh(cov)
+        projected = np.einsum(
+            "ij,ijk->ik",
+            centered,
+            np.repeat(axes, vert_counts, axis=0),
+        )
+        principal_extents = (
+            np.maximum.reduceat(projected, vert_starts, axis=0)
+            - np.minimum.reduceat(projected, vert_starts, axis=0)
+        )
+        narrow_columns = (
+            np.sort(principal_extents, axis=1)[:, 1] <= _THIN_WALL_THICKNESS
+        )
+        kept[narrow_candidates[narrow_columns]] = False
     pair_list = pair_order.tolist()
     face_list = face_values.tolist()
     pair_bounds = pair_starts.tolist()
@@ -2418,7 +2481,6 @@ def extract_thin_wall_templates(
 _ROUTE_POINT_BATCH_ELEMENTS = 262_144
 _ROUTE_BOUND_STRIDE = 16
 _ROUTE_POINT_CHUNK = 256
-_THIN_WALL_THICKNESS = 0.5
 
 
 def _nearest_route_points(
@@ -2629,6 +2691,9 @@ def _inflated_thin_wall(
         points[inner_faces[:, 1]] - points[inner_faces[:, 0]],
         points[inner_faces[:, 2]] - points[inner_faces[:, 0]],
     )
+    inner_lengths = np.linalg.norm(normals, axis=1)
+    if np.any(inner_lengths < 1e-12):
+        return None
     inward = np.zeros_like(points)
     for corner in range(3):
         np.add.at(inward, inner_faces[:, corner], -normals)
@@ -2638,6 +2703,32 @@ def _inflated_thin_wall(
     outer_vertices = (
         points + inward / lengths[:, None] * _THIN_WALL_THICKNESS
     ).astype(np.float32)
+    outer_points = outer_vertices.astype(np.float64)
+    offsets = outer_points - points
+    unit_normals = normals / inner_lengths[:, None]
+    for corner in range(3):
+        if np.any(
+            np.einsum("ij,ij->i", offsets[inner_faces[:, corner]], unit_normals)
+            >= 0.0
+        ):
+            return None
+    outer_normals = _cross_rows(
+        outer_points[inner_faces[:, 1]] - outer_points[inner_faces[:, 0]],
+        outer_points[inner_faces[:, 2]] - outer_points[inner_faces[:, 0]],
+    )
+    if np.any(np.einsum("ij,ij->i", normals, outer_normals) <= 1e-12):
+        return None
+    for start_corner, end_corner in ((0, 1), (1, 2), (2, 0)):
+        inner_edges = (
+            points[inner_faces[:, end_corner]]
+            - points[inner_faces[:, start_corner]]
+        )
+        outer_edges = (
+            outer_points[inner_faces[:, end_corner]]
+            - outer_points[inner_faces[:, start_corner]]
+        )
+        if np.any(np.einsum("ij,ij->i", inner_edges, outer_edges) <= 0.0):
+            return None
     outer_offset = len(inner_vertices)
     outer_faces = inner_faces[:, (0, 2, 1)] + outer_offset
 
@@ -2649,8 +2740,13 @@ def _inflated_thin_wall(
             (face[1], face[2]),
             (face[2], face[0]),
         ):
-            key = tuple(sorted((first, second)))
-            edge_counts[key] += 1
+            key = (first, second) if first < second else (second, first)
+            count = edge_counts[key] + 1
+            if count > 2 or (
+                count == 2 and oriented_edges[key] == (first, second)
+            ):
+                return None
+            edge_counts[key] = count
             oriented_edges[key] = first, second
     side_faces = []
     for key, count in edge_counts.items():
@@ -2673,6 +2769,18 @@ def _inflated_thin_wall(
         )
     )
     vertices = np.concatenate((inner_vertices, outer_vertices))
+    shifted = vertices.astype(np.float64) - points[0]
+    mesh_triangles = shifted[faces]
+    signed_volume = float(
+        np.einsum(
+            "ij,ij->i",
+            mesh_triangles[:, 0],
+            _cross_rows(mesh_triangles[:, 1], mesh_triangles[:, 2]),
+        ).sum()
+        / 6.0
+    )
+    if signed_volume <= 1e-9:
+        return None
     texcoords = np.zeros((len(vertices), 2), dtype=np.float32)
     return MeshPart(
         name=name,

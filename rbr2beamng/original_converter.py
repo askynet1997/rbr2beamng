@@ -1391,6 +1391,9 @@ def _convert_original(
                     colMergedAwayTriangles=(
                         prepared.collision_subdivision.merged_away_triangles
                     ),
+                    colDroppedDownwardTriangles=(
+                        prepared.collision_subdivision.dropped_downward_triangles
+                    ),
                     )
                 prepared.stage.documents = inspection.documents
                 variant_warnings = list(prepared.stage.warnings)
@@ -1956,6 +1959,9 @@ def _convert_original(
                     ),
                     "collisionMergedAwayTriangles": (
                         prepared.collision_subdivision.merged_away_triangles
+                    ),
+                    "droppedDownwardColCollisionTriangles": (
+                        prepared.collision_subdivision.dropped_downward_triangles
                     ),
                     "thinWallComponentsDetected": thin_wall_stats["detected"],
                     "thinWallComponentsRepaired": thin_wall_stats["repaired"],

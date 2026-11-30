@@ -65,6 +65,7 @@ from .models import (
     ObjectData3D,
     TrkFile,
 )
+from .col_filter import dropped_downward_col_triangles
 from .shape_check import shape_rejection
 from .textures import (
     DEFAULT_ROAD_CONDITION,
@@ -159,6 +160,7 @@ class CollisionSubdivisionStats:
     subdivided_triangles: int = 0
     fallbacks: int = 0
     merged_away_triangles: int = 0
+    dropped_downward_triangles: int = 0
 
 
 @dataclass(frozen=True)
@@ -1828,6 +1830,53 @@ def _finalize_collision_parts(
     return tuple(parts), surface_ids
 
 
+def _collect_col_subtrees(
+    col: ColFile,
+) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray]], int, int]:
+    prepared: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    meshes: list[tuple[np.ndarray, np.ndarray]] = []
+    source_triangle_count = 0
+    for subtree_index, subtree in enumerate(col.subtrees):
+        vertices = np.asarray(subtree.vertices, dtype=np.float32)
+        _require_finite(vertices, f"COL subtree {subtree_index} vertices")
+        leaves = tuple(_leaf_batches(subtree.root))
+        if not leaves:
+            continue
+        records = np.concatenate(leaves, dtype=leaves[0].dtype)
+        source_faces = np.column_stack(
+            (
+                records["a_index"],
+                records["b_index"],
+                records["c_index"],
+            )
+        ).astype(np.uint32)
+        if len(source_faces) and int(np.max(source_faces)) >= len(vertices):
+            raise OriginalAdapterError(
+                f"COL subtree {subtree_index} contains an out-of-range face"
+            )
+        source_triangle_count += len(records)
+        prepared.append((vertices, records, source_faces))
+        meshes.append((vertices, source_faces))
+
+    dropped_masks = dropped_downward_col_triangles(meshes)
+    filtered: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    dropped_count = 0
+    for (vertices, records, source_faces), dropped in zip(
+        prepared,
+        dropped_masks,
+    ):
+        batch_dropped = int(np.count_nonzero(dropped))
+        dropped_count += batch_dropped
+        if batch_dropped == len(records):
+            continue
+        if batch_dropped:
+            keep = ~dropped
+            records = records[keep]
+            source_faces = source_faces[keep]
+        filtered.append((vertices, records, source_faces))
+    return filtered, source_triangle_count, dropped_count
+
+
 def adapt_col_collision(
     col: ColFile,
     mat: MatFile,
@@ -1847,96 +1896,79 @@ def adapt_col_collision(
         tuple[int, ...],
         _CachedCollisionTemplate,
     ] = OrderedDict()
-    source_triangle_count = 0
+    filtered_subtrees, source_triangle_count, dropped_downward_count = (
+        _collect_col_subtrees(col)
+    )
+    processed_triangle_count = 0
     generated_triangle_count = 0
     subdivided_triangle_count = 0
     fallback_count = 0
     merged_triangle_count = 0
 
-    for subtree_index, subtree in enumerate(col.subtrees):
-        vertices = np.asarray(subtree.vertices, dtype=np.float32)
-        _require_finite(vertices, f"COL subtree {subtree_index} vertices")
-        for records in _leaf_batches(subtree.root):
-            source_faces = np.column_stack(
-                (
-                    records["a_index"],
-                    records["b_index"],
-                    records["c_index"],
-                )
-            ).astype(np.uint32)
+    for vertices, records, source_faces in filtered_subtrees:
+        triangles_by_material: dict[int, list[np.ndarray]] = {}
+        for record_index, record in enumerate(records):
+            processed_triangle_count += 1
             if (
-                len(source_faces)
-                and int(np.max(source_faces)) >= len(vertices)
+                progress is not None
+                and processed_triangle_count % 50_000 == 0
             ):
-                raise OriginalAdapterError(
-                    f"COL subtree {subtree_index} contains an out-of-range face"
+                progress(
+                    "Converting Original RBR collision geometry: "
+                    f"{processed_triangle_count:,} triangles"
                 )
-            triangles_by_material: dict[int, list[np.ndarray]] = {}
-            for record_index, record in enumerate(records):
-                source_triangle_count += 1
-                if (
-                    progress is not None
-                    and source_triangle_count % 50_000 == 0
-                ):
-                    progress(
-                        "Converting Original RBR collision geometry: "
-                        f"{source_triangle_count:,} triangles"
+            key = _collision_template_key(record)
+            cached = template_cache.get(key)
+            if cached is None:
+                cached = _cache_collision_template(
+                    _build_collision_subdivision_template(
+                        record,
+                        condition,
+                        map_regions,
+                        canonical,
+                        warnings,
+                        warned_selectors,
                     )
-                key = _collision_template_key(record)
-                cached = template_cache.get(key)
-                if cached is None:
-                    cached = _cache_collision_template(
-                        _build_collision_subdivision_template(
-                            record,
-                            condition,
-                            map_regions,
-                            canonical,
-                            warnings,
-                            warned_selectors,
-                        )
-                    )
-                    template_cache[key] = cached
-                    if (
-                        len(template_cache)
-                        > _COLLISION_TEMPLATE_CACHE_LIMIT
-                    ):
-                        template_cache.popitem(last=False)
-                else:
-                    template_cache.move_to_end(key)
-                fallback_count += int(cached.used_fallback)
-                merged_triangle_count += cached.merged_away
-                triangle = np.asarray(
-                    vertices[source_faces[record_index]],
-                    dtype=np.float64,
                 )
-                generated = cached.weights @ triangle
-                first = generated[:, 1] - generated[:, 0]
-                second = generated[:, 2] - generated[:, 0]
-                cross_x = first[:, 1] * second[:, 2] - first[:, 2] * second[:, 1]
-                cross_y = first[:, 2] * second[:, 0] - first[:, 0] * second[:, 2]
-                cross_z = first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]
-                valid = (
-                    cross_x * cross_x
-                    + cross_y * cross_y
-                    + cross_z * cross_z
-                    > 1e-20
-                )
-                generated_for_source = int(np.count_nonzero(valid))
-                for surface_id, indices in cached.surface_groups:
-                    selected = indices[valid[indices]]
-                    if len(selected):
-                        triangles_by_material.setdefault(
-                            surface_id,
-                            [],
-                        ).append(generated[selected])
-                generated_triangle_count += generated_for_source
-                subdivided_triangle_count += int(generated_for_source > 1)
-            _append_collision_triangle_batch(
-                triangles_by_material,
-                grouped_vertices,
-                grouped_faces,
-                grouped_counts,
+                template_cache[key] = cached
+                if len(template_cache) > _COLLISION_TEMPLATE_CACHE_LIMIT:
+                    template_cache.popitem(last=False)
+            else:
+                template_cache.move_to_end(key)
+            fallback_count += int(cached.used_fallback)
+            merged_triangle_count += cached.merged_away
+            triangle = np.asarray(
+                vertices[source_faces[record_index]],
+                dtype=np.float64,
             )
+            generated = cached.weights @ triangle
+            first = generated[:, 1] - generated[:, 0]
+            second = generated[:, 2] - generated[:, 0]
+            cross_x = first[:, 1] * second[:, 2] - first[:, 2] * second[:, 1]
+            cross_y = first[:, 2] * second[:, 0] - first[:, 0] * second[:, 2]
+            cross_z = first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]
+            valid = (
+                cross_x * cross_x
+                + cross_y * cross_y
+                + cross_z * cross_z
+                > 1e-20
+            )
+            generated_for_source = int(np.count_nonzero(valid))
+            for surface_id, indices in cached.surface_groups:
+                selected = indices[valid[indices]]
+                if len(selected):
+                    triangles_by_material.setdefault(
+                        surface_id,
+                        [],
+                    ).append(generated[selected])
+            generated_triangle_count += generated_for_source
+            subdivided_triangle_count += int(generated_for_source > 1)
+        _append_collision_triangle_batch(
+            triangles_by_material,
+            grouped_vertices,
+            grouped_faces,
+            grouped_counts,
+        )
 
     parts, surface_ids = _finalize_collision_parts(
         grouped_vertices,
@@ -1959,6 +1991,7 @@ def adapt_col_collision(
             subdivided_triangle_count,
             fallback_count,
             merged_triangle_count,
+            dropped_downward_count,
         ),
     )
     return result
@@ -2082,7 +2115,10 @@ def adapt_col_collision_all_conditions(
     passthrough_maps: dict[int, bool] = {}
     vector_ids: dict[tuple[int, ...], int] = {}
     triangles_by_vector: dict[int, list[np.ndarray]] = {}
-    source_triangle_count = 0
+    filtered_subtrees, source_triangle_count, dropped_downward_count = (
+        _collect_col_subtrees(col)
+    )
+    processed_triangle_count = 0
     generated_triangle_count = 0
     subdivided_triangle_count = 0
 
@@ -2141,35 +2177,22 @@ def adapt_col_collision_all_conditions(
                 )[:2]
         return cached[0], cached[1]
 
-    for subtree_index, subtree in enumerate(col.subtrees):
-        vertices = np.asarray(subtree.vertices, dtype=np.float32)
-        _require_finite(vertices, f"COL subtree {subtree_index} vertices")
-        leaves = tuple(_leaf_batches(subtree.root))
-        if not leaves:
-            continue
-        subtree_records = np.concatenate(leaves, dtype=leaves[0].dtype)
+    for vertices, subtree_records, subtree_faces in filtered_subtrees:
         for start in range(0, len(subtree_records), _COLLISION_BATCH_RECORDS):
             records = subtree_records[start : start + _COLLISION_BATCH_RECORDS]
-            source_faces = np.column_stack(
-                (
-                    records["a_index"],
-                    records["b_index"],
-                    records["c_index"],
-                )
-            ).astype(np.uint32)
-            if int(np.max(source_faces)) >= len(vertices):
-                raise OriginalAdapterError(
-                    f"COL subtree {subtree_index} contains an out-of-range face"
-                )
-            previous_count = source_triangle_count
-            source_triangle_count += len(records)
+            source_faces = subtree_faces[
+                start : start + _COLLISION_BATCH_RECORDS
+            ]
+            previous_count = processed_triangle_count
+            processed_triangle_count += len(records)
             if (
                 progress is not None
-                and source_triangle_count // 50_000 > previous_count // 50_000
+                and processed_triangle_count // 50_000
+                > previous_count // 50_000
             ):
                 progress(
                     "Converting Original RBR all-condition collision geometry: "
-                    f"{source_triangle_count // 50_000 * 50_000:,} triangles"
+                    f"{processed_triangle_count // 50_000 * 50_000:,} triangles"
                 )
             unique_keys, key_indices = np.unique(
                 _collision_template_keys(records),
@@ -2294,6 +2317,7 @@ def adapt_col_collision_all_conditions(
             source_triangle_count,
             generated_triangle_count,
             subdivided_triangle_count,
+            dropped_downward_triangles=dropped_downward_count,
         ),
     )
 

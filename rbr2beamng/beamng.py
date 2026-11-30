@@ -1608,25 +1608,196 @@ def _write_forest(level_dir: Path, level_id: str, forest_types: dict[str, Forest
     write_json(level_dir / "art" / "forest" / "managedItemData.json", managed)
 
 
+_HERMITE_CHECK_TS = np.linspace(0.0, 1.0, 17, dtype=np.float64)
+_HERMITE_MAX_STEP_METERS = 5.0
+
+
+def _hermite_eval(
+    p0: np.ndarray,
+    m0: np.ndarray,
+    p1: np.ndarray,
+    m1: np.ndarray,
+    ts: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    t2 = ts * ts
+    t3 = t2 * ts
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = t3 - 2.0 * t2 + ts
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = t3 - t2
+    points = (
+        h00[:, None] * p0
+        + h10[:, None] * m0
+        + h01[:, None] * p1
+        + h11[:, None] * m1
+    )
+    dh00 = 6.0 * t2 - 6.0 * ts
+    dh10 = 3.0 * t2 - 4.0 * ts + 1.0
+    dh01 = -6.0 * t2 + 6.0 * ts
+    dh11 = 3.0 * t2 - 2.0 * ts
+    tangents = (
+        dh00[:, None] * p0
+        + dh10[:, None] * m0
+        + dh01[:, None] * p1
+        + dh11[:, None] * m1
+    )
+    return points, tangents
+
+
+def _normalize_direction(
+    vector: np.ndarray,
+    fallback: np.ndarray,
+) -> np.ndarray:
+    length = float(np.linalg.norm(vector))
+    if length > 1e-8:
+        return vector / length
+    fallback_length = float(np.linalg.norm(fallback))
+    if fallback_length > 1e-8:
+        return fallback / fallback_length
+    return vector.copy()
+
+
+def _spawn_rotation_from_beamng_direction(
+    direction: np.ndarray,
+) -> list[float]:
+    forward = -np.asarray(direction, dtype=np.float64).copy()
+    forward[2] = 0.0
+    length = float(np.linalg.norm(forward))
+    if length < 1e-8:
+        forward = np.array((0.0, 1.0, 0.0), dtype=np.float64)
+    else:
+        forward /= length
+    right = np.array((forward[1], -forward[0], 0.0), dtype=np.float64)
+    up = np.array((0.0, 0.0, 1.0), dtype=np.float64)
+    return np.column_stack((right, forward, up)).flatten(order="F").tolist()
+
+
 def _converted_driveline(
     stage: RbrStage,
     origin: np.ndarray,
     map_yaw_degrees: float = 0.0,
 ) -> _ConvertedRoute:
+    raw: list[tuple[np.ndarray, np.ndarray, float]] = [
+        (
+            rotate_z(
+                source_position_to_beamng(point.position) - origin,
+                map_yaw_degrees,
+            ),
+            rotate_z(
+                source_position_to_beamng(point.direction),
+                map_yaw_degrees,
+            ),
+            float(point.distance),
+        )
+        for point in stage.driveline
+    ]
+    if len(raw) < 2:
+        return [
+            (
+                position,
+                _normalize_direction(direction, direction),
+                distance,
+            )
+            for position, direction, distance in raw
+        ]
+    is_original = getattr(stage, "source_format", None) == "original"
     result: _ConvertedRoute = []
-    for point in stage.driveline:
-        position = rotate_z(
-            source_position_to_beamng(point.position) - origin,
-            map_yaw_degrees,
-        )
-        direction = rotate_z(
-            source_position_to_beamng(point.direction),
-            map_yaw_degrees,
-        )
-        length = float(np.linalg.norm(direction))
-        if length > 1e-8:
-            direction /= length
-        result.append((position, direction, point.distance))
+    for index in range(len(raw) - 1):
+        p0, m0, d0 = raw[index]
+        p1, m1, d1 = raw[index + 1]
+        chord_vec = p1 - p0
+        chord = float(np.linalg.norm(chord_vec))
+        ds = d1 - d0
+        if index == 0:
+            result.append((p0, _normalize_direction(m0, chord_vec), d0))
+        if (
+            is_original
+            and ds > _HERMITE_MAX_STEP_METERS
+            and ds > chord + 0.02
+        ):
+            m0_norm = float(np.linalg.norm(m0))
+            m1_norm = float(np.linalg.norm(m1))
+            if (
+                m0_norm > 1e-4
+                and m1_norm > 1e-4
+                and m0_norm <= ds * 2.5
+                and m1_norm <= ds * 2.5
+            ):
+                check_pts, _ = _hermite_eval(
+                    p0,
+                    m0,
+                    p1,
+                    m1,
+                    _HERMITE_CHECK_TS,
+                )
+                herm_len = float(
+                    np.sum(np.linalg.norm(np.diff(check_pts, axis=0), axis=1))
+                )
+                if (
+                    abs(ds - herm_len) < abs(ds - chord)
+                    and abs(ds - herm_len) <= max(0.5, 0.03 * ds)
+                ):
+                    sub_count = max(
+                        2,
+                        int(math.ceil(ds / _HERMITE_MAX_STEP_METERS)),
+                    )
+                    fine_count = max(sub_count * 4, 16)
+                    ts_fine = np.linspace(
+                        0.0,
+                        1.0,
+                        fine_count + 1,
+                        dtype=np.float64,
+                    )
+                    pts_fine, tans_fine = _hermite_eval(
+                        p0,
+                        m0,
+                        p1,
+                        m1,
+                        ts_fine,
+                    )
+                    arc = np.concatenate(
+                        [
+                            np.zeros(1, dtype=np.float64),
+                            np.cumsum(
+                                np.linalg.norm(
+                                    np.diff(pts_fine, axis=0),
+                                    axis=1,
+                                )
+                            ),
+                        ]
+                    )
+                    total_arc = float(arc[-1]) if arc[-1] > 1e-8 else 1.0
+                    for step in range(1, sub_count):
+                        target_arc = total_arc * (step / sub_count)
+                        seg_i = max(
+                            0,
+                            min(
+                                int(np.searchsorted(arc, target_arc, side="right")) - 1,
+                                fine_count - 1,
+                            ),
+                        )
+                        span = arc[seg_i + 1] - arc[seg_i]
+                        alpha = (
+                            0.0
+                            if span <= 1e-12
+                            else (target_arc - arc[seg_i]) / span
+                        )
+                        pos_k = (
+                            pts_fine[seg_i] * (1.0 - alpha)
+                            + pts_fine[seg_i + 1] * alpha
+                        )
+                        tan_k = (
+                            tans_fine[seg_i] * (1.0 - alpha)
+                            + tans_fine[seg_i + 1] * alpha
+                        )
+                        result.append(
+                            (
+                                pos_k,
+                                _normalize_direction(tan_k, chord_vec),
+                                d0 + ds * (step / sub_count),
+                            )
+                        )
+        result.append((p1, _normalize_direction(m1, chord_vec), d1))
     return result
 
 
@@ -1891,9 +2062,8 @@ def _build_spawns(
                 else "Start of the converted level."
             ),
             position=[float(value) for value in start_position],
-            rotation=spawn_rotation(
-                stage.driveline[stage_start.route_index].direction,
-                map_yaw_degrees,
+            rotation=_spawn_rotation_from_beamng_direction(
+                route[stage_start.route_index][1]
             ),
         )
     ]
@@ -1910,8 +2080,7 @@ def _build_spawns(
         default=None,
     )
     if time_control is not None:
-        position, _direction = project_route(route, time_control.distance)
-        route_index = _route_index_at_distance(route, time_control.distance)
+        position, direction = project_route(route, time_control.distance)
         position[2] += 0.5
         spawns.append(
             SpawnSpec(
@@ -1919,10 +2088,7 @@ def _build_spawns(
                 label="Time Control",
                 description="Time control before the Start Line.",
                 position=[float(value) for value in position],
-                rotation=spawn_rotation(
-                    stage.driveline[route_index].direction,
-                    map_yaw_degrees,
-                ),
+                rotation=_spawn_rotation_from_beamng_direction(direction),
             )
         )
     for split in _route_splits(
@@ -1942,9 +2108,8 @@ def _build_spawns(
                     "of the converted rally stage."
                 ),
                 position=[float(value) for value in position],
-                rotation=spawn_rotation(
-                    stage.driveline[split.route_index].direction,
-                    map_yaw_degrees,
+                rotation=_spawn_rotation_from_beamng_direction(
+                    route[split.route_index][1]
                 ),
             )
         )
@@ -1990,8 +2155,7 @@ def _build_spawns(
             )
         )
     for distance, name, label, description in controls:
-        index = _route_index_at_distance(route, distance)
-        position, _direction = project_route(route, distance)
+        position, direction = project_route(route, distance)
         position[2] += 0.5
         spawns.append(
             SpawnSpec(
@@ -1999,10 +2163,7 @@ def _build_spawns(
                 label=label,
                 description=description,
                 position=[float(value) for value in position],
-                rotation=spawn_rotation(
-                    stage.driveline[index].direction,
-                    map_yaw_degrees,
-                ),
+                rotation=_spawn_rotation_from_beamng_direction(direction),
             )
         )
     return spawns
