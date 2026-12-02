@@ -45,7 +45,7 @@ from .geometry import (
     convert_transform_matrices,
     decompose_matrices,
     detect_thin_wall_shells,
-    extract_thin_wall_templates,
+    extract_grouped_thin_wall_templates,
     inflate_thin_wall_templates,
     lod_detail_size,
     partition_collision_parts,
@@ -79,6 +79,10 @@ from .models import (
     StageObject,
     WaterAppearance,
     WaterRegion,
+)
+from .original.col_filter import (
+    _clip_triangle_xy,
+    dropped_downward_col_triangles,
 )
 from .original.source import original_stage_id
 from .pacenotes import format_pacenote_summary
@@ -971,6 +975,79 @@ def _water_regions_touch(
     return bool(np.any(close_xy & (np.abs(delta[:, :, 2]) <= vertical_tolerance)))
 
 
+def _water_regions_overlap_interior(
+    first: WaterRegion,
+    second: WaterRegion,
+    *,
+    vertical_tolerance: float = 2.5,
+) -> bool:
+    """True when two same-appearance water regions share positive XY overlap area
+    within ``vertical_tolerance`` in Z (adjacent edge-touching regions return False)."""
+    if first.appearance != second.appearance:
+        return False
+    first_vertices = np.asarray(first.vertices, dtype=np.float64)
+    second_vertices = np.asarray(second.vertices, dtype=np.float64)
+    if (
+        abs(
+            float(np.median(first_vertices[:, 2]))
+            - float(np.median(second_vertices[:, 2]))
+        )
+        > vertical_tolerance
+    ):
+        return False
+    first_min = first_vertices[:, :2].min(axis=0)
+    first_max = first_vertices[:, :2].max(axis=0)
+    second_min = second_vertices[:, :2].min(axis=0)
+    second_max = second_vertices[:, :2].max(axis=0)
+    if np.any(first_max <= second_min) or np.any(second_max <= first_min):
+        return False
+    first_tris = first_vertices[
+        np.asarray(first.faces, dtype=np.uint32).reshape((-1, 3)),
+        :2,
+    ]
+    second_tris = second_vertices[
+        np.asarray(second.faces, dtype=np.uint32).reshape((-1, 3)),
+        :2,
+    ]
+    for first_tri in first_tris:
+        ft_min = first_tri.min(axis=0)
+        ft_max = first_tri.max(axis=0)
+        if np.any(ft_max <= second_min) or np.any(second_max <= ft_min):
+            continue
+        f0, f1, f2 = first_tri[0], first_tri[1], first_tri[2]
+        f_area2 = (f1[0] - f0[0]) * (f2[1] - f0[1]) - (f1[1] - f0[1]) * (
+            f2[0] - f0[0]
+        )
+        if abs(f_area2) <= 1e-8:
+            continue
+        if f_area2 < 0.0:
+            f1, f2 = f2, f1
+        for second_tri in second_tris:
+            if np.any(ft_max <= second_tri.min(axis=0)) or np.any(
+                second_tri.max(axis=0) <= ft_min
+            ):
+                continue
+            s0, s1, s2 = second_tri[0], second_tri[1], second_tri[2]
+            s_area2 = (s1[0] - s0[0]) * (s2[1] - s0[1]) - (s1[1] - s0[1]) * (
+                s2[0] - s0[0]
+            )
+            if abs(s_area2) <= 1e-8:
+                continue
+            if s_area2 < 0.0:
+                s1, s2 = s2, s1
+            poly = _clip_triangle_xy(f0, f1, f2, s0, s1, s2)
+            if len(poly) < 3:
+                continue
+            area2 = 0.0
+            px, py = poly[-1]
+            for cx, cy in poly:
+                area2 += px * cy - cx * py
+                px, py = cx, cy
+            if area2 > 1e-4:
+                return True
+    return False
+
+
 def _group_water_regions(
     regions: list[tuple[str, WaterRegion]],
 ) -> list[list[tuple[str, WaterRegion]]]:
@@ -990,7 +1067,11 @@ def _group_water_regions(
 
     for first_index, (_first_name, first_region) in enumerate(regions):
         for second_index in range(first_index + 1, len(regions)):
-            if _water_regions_touch(first_region, regions[second_index][1]):
+            second_region = regions[second_index][1]
+            if _water_regions_touch(
+                first_region,
+                second_region,
+            ) or _water_regions_overlap_interior(first_region, second_region):
                 union(first_index, second_index)
 
     grouped: dict[int, list[tuple[str, WaterRegion]]] = {}
@@ -1513,7 +1594,7 @@ def _classify_water(
             source_ids=region.source_ids,
             grid_element_size=(
                 max(0.1, min(0.5, float(min(width, height)) / 8.0))
-                if region.tiled
+                if region.tiled and area <= 400.0
                 else None
             ),
             appearance=region.appearance,
@@ -1618,6 +1699,23 @@ def _convert_water_regions_detailed(
                     f"Merged {len(group)} connected water pieces into one River"
                 )
                 continue
+            if any(
+                _water_regions_overlap_interior(
+                    group[first_index][1],
+                    group[second_index][1],
+                )
+                for first_index in range(len(group))
+                for second_index in range(first_index + 1, len(group))
+            ):
+                merged_waters = _classify_water_or_fallback(
+                    combined,
+                    f"water_group_{group_index}",
+                    warnings,
+                    route_positions,
+                )
+                if merged_waters:
+                    waters.extend(merged_waters)
+                    continue
 
         for name, region in group:
             waters.extend(
@@ -1736,11 +1834,220 @@ def _build_assets(
         "snowwallCollisionOverrideFaces": 0,
         "snowbankFloorFaces": 0,
         "overdrawnFacesRemoved": 0,
+        "droppedDownwardTriangles": 0,
     }
     sorted_usage = sorted(
         usage,
         key=lambda item: (item[0].name.casefold(), item[1], item[2]),
     )
+    co_occurring_group_of: dict[AssetKey, int] = {}
+    remaining_in_group: dict[int, int] = {}
+    buffered_groups: dict[
+        int,
+        list[
+            tuple[
+                AssetKey,
+                list[MeshPart],
+                list[MeshPart],
+                dict[str, MaterialVariant],
+                list[WaterRegion],
+                np.ndarray,
+                np.ndarray,
+            ]
+        ],
+    ] = {}
+    if options.inflate_thin_walls:
+        keys_by_transform_sig: dict[tuple[int, bytes], list[AssetKey]] = {}
+        for candidate_key in sorted_usage:
+            cand_source, cand_mode, cand_box = candidate_key
+            if (
+                cand_box
+                or cand_mode not in {"collidable", "collision"}
+                or is_btb_terrain_mesh(cand_source)
+            ):
+                continue
+            cand_matrices = _source_matrices(
+                usage[candidate_key],
+                origin,
+                map_yaw_degrees,
+            )
+            if not len(cand_matrices):
+                continue
+            rounded = np.round(cand_matrices.reshape((-1, 16)), 4)
+            ordered_rows = sorted(map(tuple, rounded.tolist()))
+            sig = (
+                len(ordered_rows),
+                hashlib.sha256(
+                    np.asarray(ordered_rows, dtype=np.float64).tobytes()
+                ).digest(),
+            )
+            keys_by_transform_sig.setdefault(sig, []).append(candidate_key)
+        for group_id, group_keys in enumerate(
+            keys for keys in keys_by_transform_sig.values() if len(keys) > 1
+        ):
+            remaining_in_group[group_id] = len(group_keys)
+            buffered_groups[group_id] = []
+            for key in group_keys:
+                co_occurring_group_of[key] = group_id
+
+    deferred_terrain_assets: list[
+        tuple[
+            AssetKey,
+            list[MeshPart],
+            list[MeshPart],
+            dict[str, MaterialVariant],
+            list[WaterRegion],
+            list[ThinWallTemplate],
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+        ]
+    ] = []
+
+    def finalize_asset(
+        target_key: AssetKey,
+        asset_output_parts: list[MeshPart],
+        asset_collision_parts: list[MeshPart],
+        asset_variants: dict[str, MaterialVariant],
+        asset_procedural_regions: list[WaterRegion],
+        asset_templates: list[ThinWallTemplate],
+        asset_bounds_min: np.ndarray,
+        asset_bounds_max: np.ndarray,
+    ) -> None:
+        target_source, target_mode, target_box = target_key
+        thin_wall_templates[target_key] = asset_templates
+        used_materials = {
+            part.material_name
+            for part in [*asset_output_parts, *asset_collision_parts]
+        } | {
+            template.part.material_name
+            for template in asset_templates
+        }
+        material_variants.update(
+            {
+                key: value
+                for key, value in asset_variants.items()
+                if key in used_materials
+            }
+        )
+        water_regions[target_key] = asset_procedural_regions
+        has_collision = any(
+            part.collision_eligible for part in asset_collision_parts
+        )
+        effective_output_parts = (
+            []
+            if target_mode == "collision" and not has_collision
+            else asset_output_parts
+        )
+        for lod_range in sorted(
+            asset_lod_bands[target_key],
+            key=repr,
+        ):
+            render_detail_size, null_detail_sizes = (
+                _lod_detail_config(
+                    asset_bounds_min,
+                    asset_bounds_max,
+                    lod_range,
+                )
+                if target_mode in {"collidable", "noncollidable"}
+                else (None, ())
+            )
+            asset_stats["lodShapes"] += int(render_detail_size is not None)
+            shape_vfs: str | None = None
+            collision_triangles = 0
+            if effective_output_parts:
+                target_name = _asset_name(
+                    target_source,
+                    target_mode,
+                    lod_range,
+                    target_box,
+                )
+                with profile_span(
+                    "write_collada",
+                    category="collada",
+                    source=str(target_source),
+                    mode=target_mode,
+                    lodRange=lod_range,
+                    renderParts=len(effective_output_parts),
+                    renderFaces=sum(
+                        len(part.faces) for part in effective_output_parts
+                    ),
+                    collisionParts=len(asset_collision_parts),
+                    collisionFaces=sum(
+                        len(part.faces) for part in asset_collision_parts
+                    ),
+                ) as collada_span:
+                    archive_name = (
+                        f"levels/{level_id}/art/shapes/{target_name}"
+                    )
+                    _, _, collision_triangles = write_collada_to_archive(
+                        shape_archive,
+                        archive_name,
+                        effective_output_parts,
+                        collision_only=target_mode == "collision",
+                        collision_parts=asset_collision_parts,
+                        render_detail_size=render_detail_size,
+                        null_detail_sizes=null_detail_sizes,
+                    )
+                    collada_span.update(
+                        target=target_name,
+                        collisionTriangles=collision_triangles,
+                    )
+                shape_vfs = f"/levels/{level_id}/art/shapes/{target_name}"
+            assets[(*target_key, lod_range)] = (
+                shape_vfs,
+                asset_bounds_min,
+                asset_bounds_max,
+                has_collision,
+                collision_triangles,
+            )
+
+    def flush_co_occurring_group(group_id: int) -> None:
+        members = buffered_groups.pop(group_id, [])
+        if not members:
+            return
+        with profile_span(
+            "detect_thin_walls",
+            category="asset",
+            source=str(members[0][0][0]),
+            mode=members[0][0][1],
+            groupSize=len(members),
+            collisionParts=sum(len(item[2]) for item in members),
+            collisionFaces=sum(
+                len(part.faces) for item in members for part in item[2]
+            ),
+        ) as thin_wall_span:
+            cleaned_groups, group_templates = (
+                extract_grouped_thin_wall_templates(
+                    [item[2] for item in members]
+                )
+            )
+            thin_wall_span.update(
+                templates=len(group_templates),
+                retainedParts=sum(len(parts) for parts in cleaned_groups),
+            )
+        combined_variants: dict[str, MaterialVariant] = {}
+        for item in members:
+            combined_variants.update(item[3])
+        for member_index, (
+            member_key,
+            member_output,
+            _member_collision,
+            member_variants,
+            member_water,
+            member_min,
+            member_max,
+        ) in enumerate(members):
+            finalize_asset(
+                member_key,
+                member_output,
+                cleaned_groups[member_index],
+                combined_variants if member_index == 0 else member_variants,
+                member_water,
+                group_templates if member_index == 0 else [],
+                member_min,
+                member_max,
+            )
     for index, asset_key in enumerate(sorted_usage, 1):
         source, mode, collision_box = asset_key
         reporter.emit(
@@ -1902,6 +2209,11 @@ def _build_assets(
             for lod_range in asset_lod_bands[asset_key]:
                 assets[(*asset_key, lod_range)] = None
             water_regions[asset_key] = []
+            group_id = co_occurring_group_of.get(asset_key)
+            if group_id is not None:
+                remaining_in_group[group_id] -= 1
+                if remaining_in_group[group_id] == 0:
+                    flush_co_occurring_group(group_id)
             continue
 
         bounds_min, bounds_max = _parts_bounds(parts)
@@ -1997,7 +2309,8 @@ def _build_assets(
             ]
             if mode == "collision":
                 output_parts = collision_parts
-        if options.inflate_thin_walls and not collision_box:
+        group_id = co_occurring_group_of.get(asset_key)
+        if options.inflate_thin_walls and not collision_box and group_id is None:
             with profile_span(
                 "detect_thin_walls",
                 category="asset",
@@ -2009,16 +2322,16 @@ def _build_assets(
                     for part in collision_parts
                 ),
             ) as thin_wall_span:
-                collision_parts, asset_thin_wall_templates = (
-                    extract_thin_wall_templates(collision_parts)
+                cleaned_groups, asset_thin_wall_templates = (
+                    extract_grouped_thin_wall_templates([collision_parts])
                 )
+                collision_parts = cleaned_groups[0]
                 thin_wall_span.update(
                     templates=len(asset_thin_wall_templates),
                     retainedParts=len(collision_parts),
                 )
         else:
             asset_thin_wall_templates = []
-        thin_wall_templates[asset_key] = asset_thin_wall_templates
         if mode != "collision":
             baked_parts: list[MeshPart] = []
             for part_index, part in enumerate(output_parts):
@@ -2094,81 +2407,127 @@ def _build_assets(
                     else ()
                 ),
             )
-        used_materials = {
-            part.material_name
-            for part in [*output_parts, *collision_parts]
-        } | {
-            template.part.material_name
-            for template in asset_thin_wall_templates
-        }
-        material_variants.update(
-            {key: value for key, value in variants.items() if key in used_materials}
-        )
-        water_regions[asset_key] = procedural_regions
-        has_collision = any(part.collision_eligible for part in collision_parts)
-        for lod_range in sorted(
-            asset_lod_bands[asset_key],
-            key=repr,
-        ):
-            render_detail_size, null_detail_sizes = (
-                _lod_detail_config(
+        if group_id is not None:
+            buffered_groups[group_id].append(
+                (
+                    asset_key,
+                    output_parts,
+                    collision_parts,
+                    variants,
+                    procedural_regions,
                     bounds_min,
                     bounds_max,
-                    lod_range,
                 )
-                if mode in {"collidable", "noncollidable"}
-                else (None, ())
             )
-            asset_stats["lodShapes"] += int(
-                render_detail_size is not None
+            remaining_in_group[group_id] -= 1
+            if remaining_in_group[group_id] == 0:
+                flush_co_occurring_group(group_id)
+            continue
+        if (
+            not collision_box
+            and is_btb_terrain_mesh(source)
+            and any(part.collision_eligible and len(part.faces) for part in collision_parts)
+        ):
+            terrain_matrices = _source_matrices(
+                usage[asset_key],
+                origin,
+                map_yaw_degrees,
             )
-            shape_vfs: str | None = None
-            collision_triangles = 0
-            if output_parts:
-                target_name = _asset_name(
-                    source,
-                    mode,
-                    lod_range,
-                    collision_box,
-                )
-                with profile_span(
-                    "write_collada",
-                    category="collada",
-                    source=str(source),
-                    mode=mode,
-                    lodRange=lod_range,
-                    renderParts=len(output_parts),
-                    renderFaces=sum(
-                        len(part.faces)
-                        for part in output_parts
-                    ),
-                    collisionParts=len(collision_parts),
-                    collisionFaces=sum(
-                        len(part.faces)
-                        for part in collision_parts
-                    ),
-                ) as collada_span:
-                    archive_name = f"levels/{level_id}/art/shapes/{target_name}"
-                    _, _, collision_triangles = write_collada_to_archive(
-                        shape_archive,
-                        archive_name,
+            if len(terrain_matrices) == 1:
+                deferred_terrain_assets.append(
+                    (
+                        asset_key,
                         output_parts,
-                        collision_only=mode == "collision",
-                        collision_parts=collision_parts,
-                        render_detail_size=render_detail_size,
-                        null_detail_sizes=null_detail_sizes,
+                        collision_parts,
+                        variants,
+                        procedural_regions,
+                        asset_thin_wall_templates,
+                        bounds_min,
+                        bounds_max,
+                        terrain_matrices[0],
                     )
-                    collada_span.update(
-                        target=target_name,
-                        collisionTriangles=collision_triangles,
-                    )
-                shape_vfs = f"/levels/{level_id}/art/shapes/{target_name}"
-            assets[(*asset_key, lod_range)] = (
-                shape_vfs,
-                bounds_min,
-                bounds_max,
-                has_collision,
-                collision_triangles,
+                )
+                continue
+        finalize_asset(
+            asset_key,
+            output_parts,
+            collision_parts,
+            variants,
+            procedural_regions,
+            asset_thin_wall_templates,
+            bounds_min,
+            bounds_max,
+        )
+
+    if deferred_terrain_assets:
+        with profile_span(
+            "filter_downward_terrain_collision",
+            category="asset",
+            assets=len(deferred_terrain_assets),
+        ) as downward_span:
+            world_meshes: list[tuple[np.ndarray, np.ndarray]] = []
+            mesh_owners: list[tuple[int, int]] = []
+            for asset_idx, item in enumerate(deferred_terrain_assets):
+                t_collision_parts = item[2]
+                t_matrix = item[8]
+                rot_t = t_matrix[:3, :3].T
+                trans = t_matrix[:3, 3]
+                for part_idx, part in enumerate(t_collision_parts):
+                    if not part.collision_eligible or not len(part.faces):
+                        continue
+                    world_verts = (
+                        np.asarray(part.vertices, dtype=np.float64) @ rot_t
+                        + trans
+                    ).astype(np.float32)
+                    part_faces = np.asarray(
+                        part.faces, dtype=np.uint32
+                    ).reshape((-1, 3))
+                    world_meshes.append((world_verts, part_faces))
+                    mesh_owners.append((asset_idx, part_idx))
+            dropped_masks = dropped_downward_col_triangles(
+                world_meshes,
+                swap_winding=False,
+            )
+            dropped_by_owner: dict[tuple[int, int], np.ndarray] = {}
+            dropped_total = 0
+            for owner_key, mask in zip(mesh_owners, dropped_masks):
+                count = int(np.count_nonzero(mask))
+                if count:
+                    dropped_total += count
+                    dropped_by_owner[owner_key] = mask
+            asset_stats["droppedDownwardTriangles"] = dropped_total
+            downward_span.update(droppedTriangles=dropped_total)
+        for asset_idx, (
+            t_key,
+            t_output_parts,
+            t_collision_parts,
+            t_variants,
+            t_water,
+            t_templates,
+            t_min,
+            t_max,
+            _t_matrix,
+        ) in enumerate(deferred_terrain_assets):
+            filtered_collision: list[MeshPart] = []
+            for part_idx, part in enumerate(t_collision_parts):
+                dropped = dropped_by_owner.get((asset_idx, part_idx))
+                if dropped is None:
+                    filtered_collision.append(part)
+                else:
+                    keep = ~dropped
+                    if np.any(keep):
+                        filtered_collision.append(
+                            replace(part, faces=np.asarray(part.faces)[keep])
+                        )
+            finalize_asset(
+                t_key,
+                t_output_parts,
+                filtered_collision,
+                t_variants,
+                t_water,
+                t_templates,
+                t_min,
+                t_max,
             )
     if snowwall_collision_overrides:
         reporter.emit(

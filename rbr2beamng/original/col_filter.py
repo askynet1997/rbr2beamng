@@ -569,22 +569,146 @@ def _assign_grid_levels(
     return levels
 
 
+def repaired_closed_manifold_winding_mask(
+    vertices: np.ndarray,
+    raw_faces: np.ndarray,
+) -> np.ndarray:
+    """Return a boolean mask of faces to flip to orient closed mixed-winding shells outward.
+
+    ``raw_faces`` uses raw COL winding ``(a, b, c)``, which becomes ``(a, c, b)``
+    on BeamNG export. Only closed, orientable 2-manifold components that have
+    at least one orientation-mismatch edge and non-zero signed volume are
+    repaired so every face points outward in BeamNG winding.
+    """
+    face_count = len(raw_faces)
+    flip_mask = np.zeros(face_count, dtype=bool)
+    if face_count < 4:
+        return flip_mask
+
+    faces = np.asarray(raw_faces, dtype=np.int64)[:, (0, 2, 1)]
+    u = faces[:, (0, 1, 2)].ravel()
+    v = faces[:, (1, 2, 0)].ravel()
+    owner = np.repeat(np.arange(face_count, dtype=np.int64), 3)
+    non_degenerate = u != v
+    if not np.all(non_degenerate):
+        u = u[non_degenerate]
+        v = v[non_degenerate]
+        owner = owner[non_degenerate]
+    if len(u) == 0:
+        return flip_mask
+
+    forward = u < v
+    lo = np.where(forward, u, v).astype(np.uint64)
+    hi = np.where(forward, v, u).astype(np.uint64)
+    keys = (lo << np.uint64(32)) | hi
+    order = np.argsort(keys, kind="mergesort")
+    keys = keys[order]
+    owner = owner[order]
+    forward = forward[order]
+
+    change = np.empty(len(keys) + 1, dtype=bool)
+    change[0] = True
+    change[-1] = True
+    change[1:-1] = keys[1:] != keys[:-1]
+    starts = np.flatnonzero(change[:-1])
+    counts = np.diff(np.flatnonzero(change))
+
+    manifold = counts == 2
+    man_starts = starts[manifold]
+    if len(man_starts) == 0:
+        return flip_mask
+
+    f1 = owner[man_starts]
+    f2 = owner[man_starts + 1]
+    mismatch = forward[man_starts] == forward[man_starts + 1]
+    if not np.any(mismatch):
+        return flip_mask
+
+    disqualified = np.zeros(face_count, dtype=bool)
+    if np.any(~non_degenerate):
+        disqualified[np.flatnonzero(~non_degenerate.reshape((-1, 3)).all(axis=1))] = True
+    for bad_start, bad_count in zip(starts[~manifold], counts[~manifold]):
+        disqualified[owner[bad_start : bad_start + bad_count]] = True
+
+    adjacency: dict[int, list[tuple[int, bool]]] = {}
+    for left, right, is_mismatch in zip(f1.tolist(), f2.tolist(), mismatch.tolist()):
+        adjacency.setdefault(left, []).append((right, is_mismatch))
+        adjacency.setdefault(right, []).append((left, is_mismatch))
+
+    verts64 = np.asarray(vertices, dtype=np.float64)
+    visited = np.zeros(face_count, dtype=bool)
+    seed_faces = np.unique(np.concatenate((f1[mismatch], f2[mismatch])))
+
+    for seed in seed_faces.tolist():
+        if visited[seed]:
+            continue
+        color: dict[int, int] = {seed: 0}
+        queue = [seed]
+        visited[seed] = True
+        valid_shell = not disqualified[seed]
+        head = 0
+        while head < len(queue):
+            current = queue[head]
+            head += 1
+            if disqualified[current]:
+                valid_shell = False
+            current_color = color[current]
+            for neighbor, edge_mismatch in adjacency.get(current, ()):
+                expected = current_color ^ int(edge_mismatch)
+                existing = color.get(neighbor)
+                if existing is None:
+                    color[neighbor] = expected
+                    visited[neighbor] = True
+                    queue.append(neighbor)
+                elif existing != expected:
+                    valid_shell = False
+        if not valid_shell or len(queue) < 4:
+            continue
+        comp_indices = np.asarray(queue, dtype=np.int64)
+        comp_flips = np.fromiter(
+            (color[face_index] == 1 for face_index in queue),
+            dtype=bool,
+            count=len(queue),
+        )
+        oriented = faces[comp_indices].copy()
+        oriented[comp_flips] = oriented[comp_flips][:, (0, 2, 1)]
+        origin = verts64[oriented[0, 0]]
+        v0 = verts64[oriented[:, 0]] - origin
+        v1 = verts64[oriented[:, 1]] - origin
+        v2 = verts64[oriented[:, 2]] - origin
+        signed_volume = float(
+            np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0
+        )
+        if abs(signed_volume) <= 1e-4:
+            continue
+        if signed_volume < 0.0:
+            comp_flips = ~comp_flips
+        flip_mask[comp_indices[comp_flips]] = True
+
+    return flip_mask
+
+
 def dropped_downward_col_triangles(
     subtree_meshes: Sequence[tuple[np.ndarray, np.ndarray]],
     *,
     vertical_threshold: float = DOWNWARD_COLLISION_VERTICAL_THRESHOLD_M,
+    swap_winding: bool = True,
 ) -> tuple[np.ndarray, ...]:
     """Return a per-subtree boolean mask of downward-facing COL triangles to drop.
 
-    ``subtree_meshes`` holds ``(vertices, raw_col_faces)`` pairs in raw COL
-    winding ``(a, b, c)``, which becomes ``(a, c, b)`` on BeamNG export.
+    When ``swap_winding`` is True (default), ``subtree_meshes`` holds
+    ``(vertices, raw_col_faces)`` pairs in raw COL winding ``(a, b, c)``,
+    which becomes ``(a, c, b)`` on BeamNG export. When False, faces are
+    already in BeamNG winding.
     """
     counts = [len(faces) for _vertices, faces in subtree_meshes]
     if vertical_threshold <= 0.0 or not any(counts):
         return tuple(np.zeros(count, dtype=bool) for count in counts)
 
     tris_list = [
-        np.asarray(vertices, dtype=np.float32)[faces[:, (0, 2, 1)]]
+        np.asarray(vertices, dtype=np.float32)[
+            faces[:, (0, 2, 1)] if swap_winding else faces
+        ]
         for vertices, faces in subtree_meshes
         if len(faces)
     ]

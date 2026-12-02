@@ -51,7 +51,12 @@ from .pacenotes import (
 from .pacenote_visualizer import render_pacenote_visualizer
 from .profiling import profile_span
 from .surface_profiles import current_surface_rules
-from .texture_cooker import CookedTextures, cook_textures, save_cooker_png
+from .texture_cooker import (
+    CookedTextures,
+    cook_textures,
+    is_pow2_size,
+    save_cooker_png,
+)
 
 
 _COOKABLE_TEXTURE_SUFFIXES = (".color.png", ".normal.png", ".data.png")
@@ -899,6 +904,37 @@ def _texture_source_sets(
     return sources, transparent_diffuse_sources
 
 
+_COMPRESSED_DDS_FOURCCS = frozenset(
+    {b"DXT1", b"DXT2", b"DXT3", b"DXT4", b"DXT5", b"ATI1", b"ATI2", b"BC4U", b"BC4S", b"BC5U", b"BC5S"}
+)
+
+
+def _dds_needs_recook(path: Path) -> bool:
+    """True when a block-compressed DDS has non-pow2 or <4px dimensions that
+    BeamNG's DDSFile::getSurfacePitch / GFXTextureManager reject or misread."""
+    try:
+        with current_filesystem().open(path, "rb") as stream:
+            header = stream.read(148)
+    except OSError:
+        return False
+    if len(header) < 128 or header[:4] != b"DDS ":
+        return False
+    height, width = struct.unpack_from("<2I", header, 12)
+    pixel_flags, fourcc = struct.unpack_from("<I4s", header, 80)
+    if not (pixel_flags & 0x4):
+        return False
+    if fourcc in _COMPRESSED_DDS_FOURCCS:
+        is_compressed = True
+    elif fourcc == b"DX10" and len(header) >= 132:
+        dxgi_format = struct.unpack_from("<I", header, 128)[0]
+        is_compressed = (70 <= dxgi_format <= 84) or (94 <= dxgi_format <= 99)
+    else:
+        is_compressed = False
+    return is_compressed and (
+        not is_pow2_size(width, height) or width < 4 or height < 4
+    )
+
+
 def _srgb_dds(data: bytes) -> bytes | None:
     """The DDS relabelled as its sRGB BC1-BC3 format, with unchanged blocks."""
     if len(data) < 128 or data[:4] != b"DDS ":
@@ -971,10 +1007,12 @@ def copy_textures(
         alpha_image = None
         transparent_coverage = 0.0
         image: Image.Image | None = None
-        needs_conversion = source.suffix.casefold() != ".dds"
+        is_source_dds = source.suffix.casefold() == ".dds"
+        recook_dds = is_source_dds and _dds_needs_recook(source)
+        needs_conversion = not is_source_dds or recook_dds
         source_stem = slugify(source.stem)
         plain_png = (
-            needs_conversion
+            not is_source_dds
             and source not in transparent_diffuse_sources
             and _plain_png_mode(source)
             in _PLAIN_PNG_ROLE_MODES.get(role, ("L", "RGB", "RGBA"))
@@ -994,10 +1032,11 @@ def copy_textures(
                                 "RGBA" if has_alpha else "RGB"
                             )
             except OSError as exc:
-                if needs_conversion:
+                if not is_source_dds:
                     raise ConversionError(
                         f"Unable to convert non-DDS texture {source}: {exc}"
                     ) from exc
+                needs_conversion = False
         if image is not None:
             if (
                 source in transparent_diffuse_sources
@@ -1056,10 +1095,14 @@ def copy_textures(
         name = texture_target_name(output_source, role)
         source_role = (source, role)
         digest = ""
-        if name.casefold() in used_names:
+        # Key by extension-stripped cooked stem: .png cooks to .dds, and BeamNG
+        # resolves textures without extension, so foo.color.dds and foo.color.png collide.
+        name_key = Path(name).stem.casefold()
+        if name_key in used_names:
             digest = hashlib.sha1(str(source).casefold().encode("utf-8")).hexdigest()[:8]
             name = texture_target_name(output_source, role, digest)
-        used_names.add(name.casefold())
+            name_key = Path(name).stem.casefold()
+        used_names.add(name_key)
         target = target_dir / name
         if output_image is not None:
             save_cooker_png(output_image, target)
@@ -1070,11 +1113,13 @@ def copy_textures(
         result[source_role] = name
         if alpha_image is not None:
             opacity_name = f"{source_stem}.opacity.data.png"
-            if opacity_name.casefold() in used_names:
+            opacity_key = Path(opacity_name).stem.casefold()
+            if opacity_key in used_names:
                 digest = digest or hashlib.sha1(str(source).casefold().encode("utf-8")).hexdigest()[:8]
                 opacity_name = f"{source_stem}_{digest}.opacity.data.png"
+                opacity_key = Path(opacity_name).stem.casefold()
             save_cooker_png(alpha_image, target_dir / opacity_name)
-            used_names.add(opacity_name.casefold())
+            used_names.add(opacity_key)
             opacity_result[source] = OpacityTexture(
                 opacity_name,
                 "smooth",
@@ -1487,7 +1532,7 @@ def _write_water(
             "foamTex": "core/art/water/foam.dds",
             "fresnelBias": 0.1,
             "fresnelPower": 4,
-            "fullReflect": True,
+            "fullReflect": False,
             "overallFoamOpacity": 0.5,
             "overallRippleMagnitude": 0.45,
             "overallWaveMagnitude": 0.12 if is_plane else 0.08,

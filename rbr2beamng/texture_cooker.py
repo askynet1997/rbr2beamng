@@ -28,6 +28,24 @@ def cooked_texture_path(source: Path) -> Path:
     return source.with_suffix(".dds")
 
 
+def is_pow2_size(width: int, height: int) -> bool:
+    return (
+        width > 0
+        and height > 0
+        and (width & (width - 1)) == 0
+        and (height & (height - 1)) == 0
+    )
+
+
+def _nearest_pow2(value: int, *, minimum: int = 1) -> int:
+    size = max(minimum, 1)
+    while size * 2 <= value:
+        size *= 2
+    if size < value and (value - size) > (size * 2 - value):
+        size *= 2
+    return max(size, minimum)
+
+
 def _write_png_chunk(stream, kind: bytes, data: bytes) -> None:
     stream.write(struct.pack(">I", len(data)) + kind)
     stream.write(data)
@@ -89,7 +107,11 @@ def _executable_path() -> Path:
     )
 
 
-def _texture_arguments(source: Path, mode: str) -> list[str]:
+def _texture_arguments(
+    source: Path,
+    mode: str,
+    size: tuple[int, int] | None = None,
+) -> list[str]:
     filesystem = current_filesystem()
     source = filesystem.read_path(source)
     output_directory = filesystem.write_path(source.parent)
@@ -98,14 +120,19 @@ def _texture_arguments(source: Path, mode: str) -> list[str]:
         "-y",
         "-o",
         str(output_directory),
-        *_texture_options(source, mode),
+        *_texture_options(source, mode, size),
         "--",
         str(source),
     ]
 
 
-def _texture_options(source: Path, mode: str) -> list[str]:
+def _texture_options(
+    source: Path,
+    mode: str,
+    size: tuple[int, int] | None = None,
+) -> list[str]:
     name = source.name.casefold()
+    is_opacity = name.endswith(".opacity.data.png")
     if name.endswith(".color.png"):
         if mode not in {"RGB", "RGBA", "P"}:
             raise ConversionError(
@@ -120,7 +147,7 @@ def _texture_options(source: Path, mode: str) -> list[str]:
                 f"Normal texture must be RGB or RGBA: {source} ({mode})"
             )
         options = ["-m", "0", "-f", "BC5_UNORM"]
-    elif name.endswith(".opacity.data.png"):
+    elif is_opacity:
         if mode not in {"1", "L"}:
             raise ConversionError(
                 f"Opacity texture must be grayscale: {source} ({mode})"
@@ -141,6 +168,22 @@ def _texture_options(source: Path, mode: str) -> list[str]:
             )
     else:
         raise ConversionError(f"Unsupported texture cooker filename: {source}")
+    if size is not None:
+        width, height = size
+        is_compressed = not is_opacity
+        if is_compressed and (width < 4 or height < 4):
+            options.extend(
+                [
+                    "-w",
+                    str(_nearest_pow2(width, minimum=4)),
+                    "-h",
+                    str(_nearest_pow2(height, minimum=4)),
+                ]
+            )
+        elif not is_pow2_size(width, height):
+            options.append("-pow2")
+            if is_opacity:
+                options.extend(["-if", "POINT"])
     return options
 
 
@@ -238,10 +281,10 @@ def cook_textures(
                 raise ConversionError(
                     f"Unable to inspect texture {source}: {exc}"
                 ) from exc
-            arguments = _texture_arguments(source, mode)
+            arguments = _texture_arguments(source, mode, source_size)
             argument_prefix = tuple(arguments[:-2])
             signature = (
-                tuple(_texture_options(source, mode)),
+                tuple(_texture_options(source, mode, source_size)),
                 _file_digest(source),
             )
             representative = representatives.get(signature)

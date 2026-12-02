@@ -547,9 +547,87 @@ def _bake_original_render_parts(
     return [part for part in output if part is not None]
 
 
+def _merge_render_parts(parts: list[MeshPart]) -> list[MeshPart]:
+    buckets: dict[tuple[str, str, int, bool], list[MeshPart]] = {}
+    for part in parts:
+        key = (
+            part.material_name,
+            part.lod_kind,
+            len(part.texcoord_sets),
+            bool(part.force_color_stream),
+        )
+        buckets.setdefault(key, []).append(part)
+
+    merged: list[MeshPart] = []
+    for bucket in buckets.values():
+        if len(bucket) == 1:
+            merged.append(bucket[0])
+            continue
+        first = bucket[0]
+        vertex_arrays = [
+            np.asarray(part.vertices, dtype=np.float32) for part in bucket
+        ]
+        offsets = np.cumsum([0, *(len(verts) for verts in vertex_arrays[:-1])])
+        faces = np.concatenate(
+            [
+                np.asarray(part.faces, dtype=np.int64) + int(offset)
+                for part, offset in zip(bucket, offsets)
+            ],
+            axis=0,
+        )
+        vertices = np.concatenate(vertex_arrays, axis=0)
+        normals = np.concatenate(
+            [np.asarray(part.normals, dtype=np.float32) for part in bucket],
+            axis=0,
+        )
+        texcoords = np.concatenate(
+            [np.asarray(part.texcoords, dtype=np.float32) for part in bucket],
+            axis=0,
+        )
+        if any(part.colors is not None for part in bucket):
+            colors = np.concatenate(
+                [
+                    np.asarray(part.colors, dtype=np.float32)
+                    if part.colors is not None
+                    else np.ones((len(verts), 4), dtype=np.float32)
+                    for part, verts in zip(bucket, vertex_arrays)
+                ],
+                axis=0,
+            )
+        else:
+            colors = None
+        texcoord_sets = (
+            tuple(
+                np.concatenate(
+                    [
+                        np.asarray(part.texcoord_sets[set_index], dtype=np.float32)
+                        for part in bucket
+                    ],
+                    axis=0,
+                )
+                for set_index in range(len(first.texcoord_sets))
+            )
+            if first.texcoord_sets
+            else ()
+        )
+        merged.append(
+            replace(
+                first,
+                vertices=vertices,
+                faces=faces,
+                normals=normals,
+                texcoords=texcoords,
+                colors=colors,
+                texcoord_sets=texcoord_sets,
+            )
+        )
+    return merged
+
+
 def _original_render_groups(
     parts: list[MeshPart],
     use_visual_lods: bool = True,
+    materials: dict[str, MaterialVariant] | None = None,
 ) -> list[
     tuple[
         str,
@@ -569,10 +647,29 @@ def _original_render_groups(
     for part in parts:
         grouped.setdefault(part.lod_group or "original_misc", []).append(part)
 
-    result = []
+    subgroups: list[tuple[str, list[MeshPart]]] = []
     for group_name, group_parts in sorted(grouped.items()):
+        if materials is None:
+            subgroups.append((group_name, group_parts))
+            continue
+        opaque_parts: list[MeshPart] = []
+        blend_parts: list[MeshPart] = []
+        for part in group_parts:
+            if has_blend_pass((part,), materials):
+                blend_parts.append(part)
+            else:
+                opaque_parts.append(part)
+        if opaque_parts and blend_parts:
+            subgroups.append((group_name, opaque_parts))
+            subgroups.append((f"{group_name}_blend", blend_parts))
+        else:
+            subgroups.append((group_name, group_parts))
+
+    result = []
+    for group_name, group_parts in subgroups:
+        merged_parts = _merge_render_parts(group_parts)
         vertices = np.concatenate(
-            [np.asarray(part.vertices, dtype=np.float64) for part in group_parts]
+            [np.asarray(part.vertices, dtype=np.float64) for part in merged_parts]
         )
         bounds_min = vertices.min(axis=0)
         bounds_max = vertices.max(axis=0)
@@ -585,7 +682,7 @@ def _original_render_groups(
                     - center.astype(np.float32)
                 ),
             )
-            for part in group_parts
+            for part in merged_parts
         ]
         has_lod = any(part.lod_kind != "any" for part in local_parts)
         if not has_lod:
@@ -1727,6 +1824,7 @@ def _convert_original(
                 render_groups = _original_render_groups(
                     render_parts,
                     options.use_visual_lods,
+                    materials=materials,
                 )
                 for group_index, (
                     group_name,

@@ -2478,6 +2478,131 @@ def extract_thin_wall_templates(
     return cleaned_parts, templates
 
 
+def extract_grouped_thin_wall_templates(
+    part_groups: Sequence[list[MeshPart]],
+    *,
+    maximum_gap: float = 0.2,
+) -> tuple[list[list[MeshPart]], list[ThinWallTemplate]]:
+    """Detect and extract thin walls across a group of co-located MeshPart lists.
+
+    BTB often splits one sign or barrier into separate ``.x`` files per
+    material (front face, rim, back face, posts) sharing identical transforms.
+    Combining their collision-eligible faces lets ``detect_thin_wall_shells``
+    pair opposing faces across files and materials, then strips the extracted
+    faces from each owning part.
+    """
+    cleaned_groups = [list(parts) for parts in part_groups]
+    eligible: list[tuple[int, int, MeshPart]] = [
+        (group_index, part_index, part)
+        for group_index, parts in enumerate(cleaned_groups)
+        for part_index, part in enumerate(parts)
+        if part.collision_eligible and len(part.faces)
+    ]
+    if not eligible:
+        return cleaned_groups, []
+    if len(eligible) == 1:
+        group_index, _part_index, _part = eligible[0]
+        cleaned, templates = extract_thin_wall_templates(
+            cleaned_groups[group_index],
+            maximum_gap=maximum_gap,
+        )
+        cleaned_groups[group_index] = cleaned
+        return cleaned_groups, templates
+
+    vertices_list: list[np.ndarray] = []
+    faces_list: list[np.ndarray] = []
+    spans: list[tuple[int, int, int, int, MeshPart]] = []
+    vertex_offset = 0
+    face_offset = 0
+    for group_index, part_index, part in eligible:
+        part_vertices = np.asarray(part.vertices, dtype=np.float32)
+        part_faces = np.asarray(part.faces, dtype=np.uint32).reshape((-1, 3))
+        vertices_list.append(part_vertices)
+        faces_list.append(part_faces + np.uint32(vertex_offset))
+        spans.append(
+            (
+                group_index,
+                part_index,
+                face_offset,
+                face_offset + len(part_faces),
+                part,
+            )
+        )
+        vertex_offset += len(part_vertices)
+        face_offset += len(part_faces)
+
+    combined_vertices = np.concatenate(vertices_list, axis=0)
+    combined_faces = np.concatenate(faces_list, axis=0)
+    first_part = eligible[0][2]
+    combined = MeshPart(
+        name=first_part.name,
+        vertices=combined_vertices,
+        faces=combined_faces,
+        normals=np.zeros_like(combined_vertices),
+        texcoords=np.zeros((len(combined_vertices), 2), dtype=np.float32),
+        colors=np.ones((len(combined_vertices), 4), dtype=np.float32),
+        material_index=first_part.material_index,
+        material_name=first_part.material_name,
+        collision_eligible=True,
+    )
+    shells = detect_thin_wall_shells(combined, maximum_gap=maximum_gap)
+    if not shells:
+        return cleaned_groups, []
+
+    removed_faces = {
+        face_index
+        for shell in shells
+        for face_index in shell.source_faces
+    }
+    removals_by_group: dict[int, dict[int, np.ndarray]] = {}
+    for group_index, part_index, face_start, face_end, part in spans:
+        part_len = face_end - face_start
+        keep_mask = np.ones(part_len, dtype=bool)
+        any_removed = False
+        for local_index in range(part_len):
+            if face_start + local_index in removed_faces:
+                keep_mask[local_index] = False
+                any_removed = True
+        if any_removed:
+            removals_by_group.setdefault(group_index, {})[part_index] = keep_mask
+
+    for group_index, part_masks in removals_by_group.items():
+        updated: list[MeshPart] = []
+        for part_index, part in enumerate(cleaned_groups[group_index]):
+            keep_mask = part_masks.get(part_index)
+            if keep_mask is None:
+                updated.append(part)
+            elif np.any(keep_mask):
+                updated.append(
+                    replace(part, faces=np.asarray(part.faces)[keep_mask])
+                )
+        cleaned_groups[group_index] = updated
+
+    templates: list[ThinWallTemplate] = []
+    for shell in shells:
+        owner_part = first_part
+        shell_face_set = set(shell.source_faces)
+        best_count = 0
+        for _g, _p, face_start, face_end, part in spans:
+            overlap = sum(
+                1 for idx in range(face_start, face_end) if idx in shell_face_set
+            )
+            if overlap > best_count:
+                best_count = overlap
+                owner_part = part
+        templates.append(
+            ThinWallTemplate(
+                replace(
+                    combined,
+                    material_index=owner_part.material_index,
+                    material_name=owner_part.material_name,
+                ),
+                shell,
+            )
+        )
+    return cleaned_groups, templates
+
+
 _ROUTE_POINT_BATCH_ELEMENTS = 262_144
 _ROUTE_BOUND_STRIDE = 16
 _ROUTE_POINT_CHUNK = 256

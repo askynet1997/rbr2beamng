@@ -65,7 +65,10 @@ from .models import (
     ObjectData3D,
     TrkFile,
 )
-from .col_filter import dropped_downward_col_triangles
+from .col_filter import (
+    dropped_downward_col_triangles,
+    repaired_closed_manifold_winding_mask,
+)
 from .shape_check import shape_rejection
 from .textures import (
     DEFAULT_ROAD_CONDITION,
@@ -1853,6 +1856,28 @@ def _collect_col_subtrees(
         if len(source_faces) and int(np.max(source_faces)) >= len(vertices):
             raise OriginalAdapterError(
                 f"COL subtree {subtree_index} contains an out-of-range face"
+            )
+        flipped = repaired_closed_manifold_winding_mask(vertices, source_faces)
+        if np.any(flipped):
+            records = records.copy()
+            source_faces = source_faces.copy()
+            source_faces[flipped, 1], source_faces[flipped, 2] = (
+                source_faces[flipped, 2].copy(),
+                source_faces[flipped, 1].copy(),
+            )
+            for b_field, c_field in (
+                ("b_index", "c_index"),
+                ("b_material_1_uv", "c_material_1_uv"),
+                ("b_material_2_uv", "c_material_2_uv"),
+            ):
+                b_vals = records[b_field][flipped].copy()
+                records[b_field][flipped] = records[c_field][flipped]
+                records[c_field][flipped] = b_vals
+            blend = records["blending"][flipped]
+            records["blending"][flipped] = (
+                (blend & 0x801F)
+                | ((blend & 0x03E0) << 5)
+                | ((blend & 0x7C00) >> 5)
             )
         source_triangle_count += len(records)
         prepared.append((vertices, records, source_faces))
