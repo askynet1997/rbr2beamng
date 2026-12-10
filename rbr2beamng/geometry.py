@@ -1600,7 +1600,7 @@ def _write_indices(stream: TextIO, values: np.ndarray, offset: int = 0) -> None:
         stream.write(_INDEX_CHUNK_FORMAT[: 3 * len(values_tuple) - 1] % values_tuple)
 
 
-DEFAULT_COLLISION_CHUNK_TRIANGLES = 16_384
+DEFAULT_COLLISION_CHUNK_TRIANGLES = 65_536
 
 
 def _collision_faces(part: MeshPart) -> np.ndarray:

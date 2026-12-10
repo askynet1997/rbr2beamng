@@ -39,6 +39,7 @@ GROUND_TYPES = frozenset(
         "ASPHALT_OLD",
         "ASPHALT_WET",
         "BRANCHES_STRONG",
+        "COBBLESTONE",
         "DIRT",
         "DIRT_DUSTY",
         "DIRT_DUSTY_LOOSE",

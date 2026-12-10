@@ -990,6 +990,10 @@ def copy_textures(
     result: dict[tuple[Path, str], str] = {}
     opacity_result: dict[Path, OpacityTexture] = {}
     used_names: set[str] = set()
+    seen_content: dict[
+        tuple[bytes, str, bool, tuple[int, ...]],
+        tuple[str, OpacityTexture | None],
+    ] = {}
     sorted_sources = sorted(
         sources,
         key=lambda item: (str(item[0]).casefold(), item[1]),
@@ -1004,6 +1008,36 @@ def copy_textures(
             )
         ):
             progress(current, len(sorted_sources), source)
+        source_role = (source, role)
+        wants_opacity = source in transparent_diffuse_sources
+        cutout_refs = (
+            tuple(
+                sorted(
+                    {
+                        material.cutout_alpha_ref
+                        for material in transparent_diffuse_sources[source]
+                        if material.cutout_alpha_ref is not None
+                        and material.cutout_alpha_ref < 255
+                    }
+                )
+            )
+            if wants_opacity
+            else ()
+        )
+        source_bytes = filesystem.read_bytes(source)
+        content_key = (
+            hashlib.sha256(source_bytes).digest(),
+            role,
+            wants_opacity,
+            cutout_refs,
+        )
+        cached = seen_content.get(content_key)
+        if cached is not None:
+            cached_name, cached_opacity = cached
+            result[source_role] = cached_name
+            if cached_opacity is not None:
+                opacity_result[source] = cached_opacity
+            continue
         alpha_image = None
         transparent_coverage = 0.0
         image: Image.Image | None = None
@@ -1013,7 +1047,7 @@ def copy_textures(
         source_stem = slugify(source.stem)
         plain_png = (
             not is_source_dds
-            and source not in transparent_diffuse_sources
+            and not wants_opacity
             and _plain_png_mode(source)
             in _PLAIN_PNG_ROLE_MODES.get(role, ("L", "RGB", "RGBA"))
         )
@@ -1039,7 +1073,7 @@ def copy_textures(
                 needs_conversion = False
         if image is not None:
             if (
-                source in transparent_diffuse_sources
+                wants_opacity
                 and "A" in image.getbands()
                 and image.getchannel("A").getextrema()[0] < 255
             ):
@@ -1051,17 +1085,11 @@ def copy_textures(
                 # Native-fp16 shaders round opacity, so a texel exactly on
                 # alphaRef can fail its cutout test. Kept texels draw opaque
                 # whatever their value.
-                cutout_refs = {
-                    material.cutout_alpha_ref
-                    for material in transparent_diffuse_sources[source]
-                    if material.cutout_alpha_ref is not None
-                    and material.cutout_alpha_ref < 255
-                }
                 if cutout_refs:
                     alpha_image = alpha_image.point(
                         [value + (value in cutout_refs) for value in range(256)]
                     )
-        if alpha_image is None and source in transparent_diffuse_sources:
+        if alpha_image is None and wants_opacity:
             requesting_materials = [
                 material.name
                 for material in transparent_diffuse_sources[source]
@@ -1080,7 +1108,7 @@ def copy_textures(
         )
         srgb_dds = None
         if role == "color" and not needs_conversion and color_without_alpha is None:
-            srgb_dds = _srgb_dds(filesystem.read_bytes(source))
+            srgb_dds = _srgb_dds(source_bytes)
             needs_conversion = srgb_dds is None and image is not None
         output_image = (
             color_without_alpha
@@ -1093,7 +1121,6 @@ def copy_textures(
             else source
         )
         name = texture_target_name(output_source, role)
-        source_role = (source, role)
         digest = ""
         # Key by extension-stripped cooked stem: .png cooks to .dds, and BeamNG
         # resolves textures without extension, so foo.color.dds and foo.color.png collide.
@@ -1111,6 +1138,7 @@ def copy_textures(
         else:
             filesystem.copy2(source, target)
         result[source_role] = name
+        opacity_texture: OpacityTexture | None = None
         if alpha_image is not None:
             opacity_name = f"{source_stem}.opacity.data.png"
             opacity_key = Path(opacity_name).stem.casefold()
@@ -1120,11 +1148,13 @@ def copy_textures(
                 opacity_key = Path(opacity_name).stem.casefold()
             save_cooker_png(alpha_image, target_dir / opacity_name)
             used_names.add(opacity_key)
-            opacity_result[source] = OpacityTexture(
+            opacity_texture = OpacityTexture(
                 opacity_name,
                 "smooth",
                 transparent_coverage,
             )
+            opacity_result[source] = opacity_texture
+        seen_content[content_key] = (name, opacity_texture)
     return result, opacity_result
 
 
@@ -2469,10 +2499,40 @@ def _write_rally_stage(
         }
     )
     mission_info = {
+        "additionalAttributes": {},
         "author": metadata.author,
+        "careerSetup": {
+            "defaultStarKeys": ["bronzeTime", "silverTime", "goldTime"],
+            "showInFreeroam": True,
+            "skill": "(none)",
+            "starOutroTexts": {},
+            "starRewards": {},
+            "starsActive": {
+                "bronzeTime": True,
+                "goldTime": True,
+                "silverTime": True,
+            },
+        },
+        "customAdditionalAttributes": {},
         "date": timestamp,
         "description": description,
         "devMission": False,
+        "grouping": {"id": "", "label": ""},
+        "isAvailableAsScenario": True,
+        "layers": [
+            {
+                "dir": f"/gameplay/missions/{level_id}/rallyStage/stage/",
+                "fixed": True,
+                "isMissionFolderDir": True,
+                "isMissionTypeDir": False,
+            },
+            {
+                "dir": "/gameplay/missionTypes/rallyStage/",
+                "fixed": True,
+                "isMissionFolderDir": False,
+                "isMissionTypeDir": True,
+            },
+        ],
         "missionType": "rallyStage",
         "missionTypeData": mission_type_data,
         "name": title,
@@ -2480,7 +2540,11 @@ def _write_rally_stage(
         "setupModules": {
             "environment": {"enabled": False},
             "traffic": {"enabled": False},
-            "vehicles": {"enabled": True, "includePlayerVehicle": True, "vehicles": {}},
+            "vehicles": {
+                "enabled": True,
+                "includePlayerVehicle": True,
+                "vehicles": [],
+            },
         },
         "startCondition": {"type": "automatic"},
         "startTrigger": {
@@ -2943,10 +3007,14 @@ def validate_package(
         "silverTimeTotal",
         "startScreenText",
     }
+    career_setup = mission_info.get("careerSetup")
     if (
         not isinstance(mission_type_data, dict)
         or set(mission_type_data) != mission_type_fields
         or mission_info.get("startCondition") != {"type": "automatic"}
+        or mission_info.get("isAvailableAsScenario") is not True
+        or not isinstance(career_setup, dict)
+        or career_setup.get("showInFreeroam") is not True
     ):
         raise ConversionError("Generated rally mission data is invalid")
     start_positions = race.get("startPositions")

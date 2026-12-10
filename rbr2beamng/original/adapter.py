@@ -2377,6 +2377,39 @@ def _quaternion_matrix(
     )
 
 
+_THIN_POST_MIN_HEIGHT = 0.35
+_THIN_POST_MAX_HEIGHT = 3.5
+_THIN_POST_MAX_WIDTH = 0.25
+_THIN_SIGN_MAX_HEIGHT = 4.0
+_THIN_SIGN_MAX_THICKNESS = 0.22
+_THIN_SIGN_MAX_WIDTH = 2.75
+THIN_POST_SOFT_RESISTANCE = 4000.0
+
+
+def is_thin_post_or_sign(vertices: np.ndarray) -> bool:
+    """True for thin vertical posts/stakes or thin sign boards that impale vehicles if solid."""
+    if len(vertices) < 3:
+        return False
+    height = float(vertices[:, 2].max() - vertices[:, 2].min())
+    if height < _THIN_POST_MIN_HEIGHT or height > _THIN_SIGN_MAX_HEIGHT:
+        return False
+    xy = vertices[:, :2]
+    centered = xy - xy.mean(axis=0)
+    dx = centered[:, 0]
+    dy = centered[:, 1]
+    a = float(np.dot(dx, dx))
+    b = float(np.dot(dx, dy))
+    c = float(np.dot(dy, dy))
+    angle = 0.5 * math.atan2(2.0 * b, a - c)
+    ca, sa = math.cos(angle), math.sin(angle)
+    u = dx * ca + dy * sa
+    v = -dx * sa + dy * ca
+    minor, major = sorted((float(u.max() - u.min()), float(v.max() - v.min())))
+    if major <= _THIN_POST_MAX_WIDTH and height <= _THIN_POST_MAX_HEIGHT:
+        return True
+    return minor <= _THIN_SIGN_MAX_THICKNESS and major <= _THIN_SIGN_MAX_WIDTH
+
+
 def adapt_trk_shape_collision(
     trk: TrkFile,
     *,
@@ -2387,11 +2420,13 @@ def adapt_trk_shape_collision(
 
     Templates RBR never collides with are left out. RBR collides with closed
     zero-thickness shapes, which BeamNG vehicles pass through, so mostly
-    vertical ones become 0.5 m slabs when inflating thin walls.
+    vertical ones become 0.5 m slabs when inflating thin walls. Thin roadside
+    posts and sign boards are routed to soft/bendable collision so they do not
+    impale node-beam vehicles.
     """
-    grouped_vertices: dict[int, list[np.ndarray]] = {}
-    grouped_faces: dict[int, list[np.ndarray]] = {}
-    grouped_counts: dict[int, int] = {}
+    grouped_vertices: dict[tuple[int, bool], list[np.ndarray]] = {}
+    grouped_faces: dict[tuple[int, bool], list[np.ndarray]] = {}
+    grouped_counts: dict[tuple[int, bool], int] = {}
     warnings: list[str] = []
     rejected: Counter[str] = Counter()
     rejected_instances = 0
@@ -2415,6 +2450,9 @@ def adapt_trk_shape_collision(
             rejected_instances += len(mesh.instances)
             continue
         material_id = int(mesh.material_id)
+        surface = surfaces.get(material_id) if surfaces is not None else None
+        is_water = bool(surface and surface.profile and surface.profile.water)
+        already_soft = soft_bendable_resistance(surface) > 0.0
         flat = inflate_thin_walls and is_flat_closed_mesh(local_vertices, local_faces)
         for instance in mesh.instances:
             scale = np.asarray(instance.scale, dtype=np.float64)
@@ -2426,15 +2464,21 @@ def adapt_trk_shape_collision(
             faces = local_faces
             if np.linalg.det(rotation) * float(np.prod(scale)) < 0:
                 faces = faces[:, (0, 2, 1)]
+            soft_thin = (
+                not is_water
+                and not already_soft
+                and is_thin_post_or_sign(vertices)
+            )
             if flat:
                 slab = thicken_flat_wall(vertices, faces)
                 if slab is not None:
                     vertices, faces = slab
             vertices = vertices.astype(np.float32)
-            base = grouped_counts.get(material_id, 0)
-            grouped_vertices.setdefault(material_id, []).append(vertices)
-            grouped_faces.setdefault(material_id, []).append(faces + base)
-            grouped_counts[material_id] = base + len(vertices)
+            group_key = (material_id, soft_thin)
+            base = grouped_counts.get(group_key, 0)
+            grouped_vertices.setdefault(group_key, []).append(vertices)
+            grouped_faces.setdefault(group_key, []).append(faces + base)
+            grouped_counts[group_key] = base + len(vertices)
     if rejected:
         warnings.append(
             f"Left out {sum(rejected.values())} Original shape collision templates "
@@ -2442,13 +2486,21 @@ def adapt_trk_shape_collision(
             + ", ".join(f"{count} {reason}" for reason, count in sorted(rejected.items()))
         )
 
-    parts, surface_ids = _finalize_collision_parts(
-        grouped_vertices,
-        grouped_faces,
-        surfaces,
-        "shape_collision",
-    )
-    return AdaptedCollision(parts, surface_ids, tuple(warnings))
+    parts: list[MeshPart] = []
+    surface_ids: list[int] = []
+    for material_id, soft_thin in sorted(grouped_faces):
+        group_parts, _ = _finalize_collision_parts(
+            {material_id: grouped_vertices[(material_id, soft_thin)]},
+            {material_id: grouped_faces[(material_id, soft_thin)]},
+            surfaces,
+            "shape_collision_soft" if soft_thin else "shape_collision",
+        )
+        part = group_parts[0]
+        if soft_thin:
+            part.material_name = f"{part.material_name}_soft"
+        parts.append(part)
+        surface_ids.append(material_id)
+    return AdaptedCollision(tuple(parts), tuple(surface_ids), tuple(warnings))
 
 
 def _texture_entries(
@@ -3466,18 +3518,26 @@ def prepare_original_variant(
     for part, surface_id in zip(shape_collision.parts, shape_collision.surface_ids):
         name = f"original_surface_{surface_id:03d}"
         resistance = soft_bendable_resistance(surfaces.get(surface_id))
+        if not resistance and part.material_name.endswith("_soft"):
+            resistance = THIN_POST_SOFT_RESISTANCE
         if resistance:
-            source = variants[name]
-            name = f"{name}_soft"
-            material = replace(source.material, index=len(rbr_materials), name=name)
-            rbr_materials.append(material)
-            variants[name] = replace(
-                source,
-                material=material,
-                ground_type=f"RBR_SOFT_{round(resistance)}",
-                ground_depth=_SOFT_GROUND_DEPTH,
-                soft_resistance=resistance,
-            )
+            soft_name = f"{name}_soft"
+            if soft_name not in variants:
+                source = variants[name]
+                material = replace(
+                    source.material,
+                    index=len(rbr_materials),
+                    name=soft_name,
+                )
+                rbr_materials.append(material)
+                variants[soft_name] = replace(
+                    source,
+                    material=material,
+                    ground_type=f"RBR_SOFT_{round(resistance)}",
+                    ground_depth=_SOFT_GROUND_DEPTH,
+                    soft_resistance=resistance,
+                )
+            name = soft_name
             part.material_name = name
         part.material_index = variants[name].material.index
     if soft_volume_part is not None:

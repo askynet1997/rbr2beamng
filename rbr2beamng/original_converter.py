@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import zipfile
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -624,6 +625,146 @@ def _merge_render_parts(parts: list[MeshPart]) -> list[MeshPart]:
     return merged
 
 
+_RENDER_CELL_SIZE = 200.0
+_RENDER_BLOCK_CLUSTER_MIN = 32
+_MAX_RENDER_GROUP_FACES = 65_536
+
+
+def _merge_collision_parts_by_material(parts: list[MeshPart]) -> list[MeshPart]:
+    buckets: dict[str, list[MeshPart]] = {}
+    for part in parts:
+        if len(part.faces):
+            buckets.setdefault(part.material_name, []).append(part)
+    merged: list[MeshPart] = []
+    for bucket in buckets.values():
+        if len(bucket) == 1:
+            merged.append(bucket[0])
+            continue
+        first = bucket[0]
+        vertex_arrays = [
+            np.asarray(part.vertices, dtype=np.float32) for part in bucket
+        ]
+        offsets = np.cumsum([0, *(len(verts) for verts in vertex_arrays[:-1])])
+        faces = np.concatenate(
+            [
+                np.asarray(part.faces, dtype=np.uint32) + int(offset)
+                for part, offset in zip(bucket, offsets)
+            ],
+            axis=0,
+        )
+        vertices = np.concatenate(vertex_arrays, axis=0)
+        vertex_count = len(vertices)
+        merged.append(
+            replace(
+                first,
+                vertices=vertices,
+                faces=faces,
+                normals=np.zeros((vertex_count, 3), dtype=np.float32),
+                texcoords=np.zeros((vertex_count, 2), dtype=np.float32),
+                colors=np.ones((vertex_count, 4), dtype=np.float32),
+                texcoord_sets=(),
+            )
+        )
+    return merged
+
+
+def _split_render_parts_spatially(
+    parts: list[MeshPart],
+    *,
+    max_faces: int = _MAX_RENDER_GROUP_FACES,
+) -> list[list[MeshPart]]:
+    active = [
+        (part, np.asarray(part.faces, dtype=np.int64).reshape((-1, 3)))
+        for part in parts
+        if len(part.faces)
+    ]
+    counts = [len(faces) for _part, faces in active]
+    total = sum(counts)
+    if total <= max_faces:
+        return [parts]
+
+    centroids = np.concatenate(
+        [
+            np.asarray(part.vertices, dtype=np.float32)[faces].mean(axis=1)
+            for part, faces in active
+        ],
+        axis=0,
+    )
+    part_ids = np.repeat(np.arange(len(active), dtype=np.int32), counts)
+    face_indices = np.concatenate(
+        [np.arange(count, dtype=np.int32) for count in counts]
+    )
+
+    stack: list[np.ndarray] = [np.arange(total, dtype=np.int32)]
+    leaves: list[np.ndarray] = []
+    while stack:
+        current = stack.pop()
+        if len(current) <= max_faces:
+            leaves.append(current)
+            continue
+        pts = centroids[current, :2]
+        span = pts.max(axis=0) - pts.min(axis=0)
+        axis = int(np.argmax(span))
+        if float(span[axis]) <= 0.0:
+            leaves.append(current)
+            continue
+        mid = len(current) // 2
+        order = np.argpartition(pts[:, axis], mid)
+        left = current[order[:mid]]
+        right = current[order[mid:]]
+        if not len(left) or not len(right):
+            leaves.append(current)
+            continue
+        stack.append(right)
+        stack.append(left)
+
+    chunks: list[list[MeshPart]] = []
+    for leaf in leaves:
+        leaf.sort()
+        leaf_part_ids = part_ids[leaf]
+        split_points = (
+            np.flatnonzero(leaf_part_ids[1:] != leaf_part_ids[:-1]) + 1
+        )
+        starts = np.concatenate(([0], split_points))
+        ends = np.concatenate((split_points, [len(leaf)]))
+        chunk_parts: list[MeshPart] = []
+        for start, end in zip(starts, ends):
+            part, faces = active[int(leaf_part_ids[start])]
+            sub_faces = faces[face_indices[leaf[start:end]]]
+            used, inverse = np.unique(sub_faces, return_inverse=True)
+            compact_faces = inverse.reshape((-1, 3)).astype(np.int64)
+            vertices = np.asarray(part.vertices, dtype=np.float32)[used]
+            normals = np.asarray(part.normals, dtype=np.float32)[used]
+            texcoords = np.asarray(part.texcoords, dtype=np.float32)[used]
+            colors = (
+                np.asarray(part.colors, dtype=np.float32)[used]
+                if part.colors is not None
+                else None
+            )
+            texcoord_sets = (
+                tuple(
+                    np.asarray(uv, dtype=np.float32)[used]
+                    for uv in part.texcoord_sets
+                )
+                if part.texcoord_sets
+                else ()
+            )
+            chunk_parts.append(
+                replace(
+                    part,
+                    vertices=vertices,
+                    faces=compact_faces,
+                    normals=normals,
+                    texcoords=texcoords,
+                    colors=colors,
+                    texcoord_sets=texcoord_sets,
+                )
+            )
+        if chunk_parts:
+            chunks.append(chunk_parts)
+    return chunks
+
+
 def _original_render_groups(
     parts: list[MeshPart],
     use_visual_lods: bool = True,
@@ -643,9 +784,39 @@ def _original_render_groups(
             for part in parts
             if part.lod_kind != "far"
         ]
-    grouped: dict[str, list[MeshPart]] = {}
+    raw_grouped: dict[str, list[MeshPart]] = {}
     for part in parts:
-        grouped.setdefault(part.lod_group or "original_misc", []).append(part)
+        raw_grouped.setdefault(part.lod_group or "original_misc", []).append(part)
+
+    cluster_group_names = [
+        name
+        for name in raw_grouped
+        if name.startswith(("original_block_", "original_interactive_"))
+    ]
+    if len(cluster_group_names) > _RENDER_BLOCK_CLUSTER_MIN:
+        grouped: dict[str, list[MeshPart]] = {
+            name: group_parts
+            for name, group_parts in raw_grouped.items()
+            if not name.startswith(("original_block_", "original_interactive_"))
+        }
+        for name in cluster_group_names:
+            group_parts = raw_grouped[name]
+            verts = np.concatenate(
+                [np.asarray(part.vertices, dtype=np.float64) for part in group_parts]
+            )
+            center = (verts.min(axis=0) + verts.max(axis=0)) * 0.5
+            cell_x = int(math.floor(float(center[0]) / _RENDER_CELL_SIZE))
+            cell_y = int(math.floor(float(center[1]) / _RENDER_CELL_SIZE))
+            cell_prefix = f"original_cell_{cell_x}_{cell_y}"
+            for part in group_parts:
+                target_name = (
+                    f"{cell_prefix}_static"
+                    if part.lod_kind == "any"
+                    else cell_prefix
+                )
+                grouped.setdefault(target_name, []).append(part)
+    else:
+        grouped = raw_grouped
 
     subgroups: list[tuple[str, list[MeshPart]]] = []
     for group_name, group_parts in sorted(grouped.items()):
@@ -668,6 +839,47 @@ def _original_render_groups(
     result = []
     for group_name, group_parts in subgroups:
         merged_parts = _merge_render_parts(group_parts)
+        has_lod = any(part.lod_kind != "any" for part in merged_parts)
+        if not has_lod:
+            chunks = _split_render_parts_spatially(merged_parts)
+            single_chunk = len(chunks) == 1
+            for chunk_index, chunk_parts in enumerate(chunks):
+                chunk_name = (
+                    group_name
+                    if single_chunk
+                    else f"{group_name}_{chunk_index:03d}"
+                )
+                vertices = np.concatenate(
+                    [
+                        np.asarray(part.vertices, dtype=np.float64)
+                        for part in chunk_parts
+                    ]
+                )
+                bounds_min = vertices.min(axis=0)
+                bounds_max = vertices.max(axis=0)
+                center = (bounds_min + bounds_max) * 0.5
+                local_parts = [
+                    replace(
+                        part,
+                        name=f"{part.name}_L2",
+                        vertices=(
+                            np.asarray(part.vertices, dtype=np.float32)
+                            - center.astype(np.float32)
+                        ),
+                    )
+                    for part in chunk_parts
+                ]
+                result.append(
+                    (
+                        chunk_name,
+                        center.tolist(),
+                        local_parts,
+                        (),
+                        False,
+                    )
+                )
+            continue
+
         vertices = np.concatenate(
             [np.asarray(part.vertices, dtype=np.float64) for part in merged_parts]
         )
@@ -684,22 +896,6 @@ def _original_render_groups(
             )
             for part in merged_parts
         ]
-        has_lod = any(part.lod_kind != "any" for part in local_parts)
-        if not has_lod:
-            result.append(
-                (
-                    group_name,
-                    center.tolist(),
-                    [
-                        replace(part, name=f"{part.name}_L2")
-                        for part in local_parts
-                    ],
-                    (),
-                    False,
-                )
-            )
-            continue
-
         radius = float(np.linalg.norm(bounds_max - bounds_min) * 0.5)
         near_detail = max(3, lod_detail_size(radius, 575.0))
         far_detail = 2
@@ -1617,7 +1813,9 @@ def _convert_original(
                             inflateCacheHit=thin_wall_inflate_hit,
                             **thin_wall_stats,
                         )
-                    collision_parts.extend(thin_wall_repairs)
+                    collision_parts.extend(
+                        _merge_collision_parts_by_material(thin_wall_repairs)
+                    )
                 else:
                     thin_wall_stats = {
                         "detected": 0,

@@ -840,6 +840,33 @@ def read_rbr_surfaces(rbr_root: Path) -> dict[int, RbrSurface]:
             physics_fingerprint=fingerprint,
             catalog_version=catalog.version,
         )
+    # NGP 6.5 cobblestone IDs (89-91) are authored in RSF stages (e.g. Graciosa I,
+    # Aguimes) even when physics.lsp omits them; physics.lsp still wins if defined.
+    for surface_id, name, water_factor in (
+        (89, "Cobble_Dry", 0.0),
+        (90, "Cobble_Damp", 0.5),
+        (91, "Cobble_Wet", 1.0),
+    ):
+        if surface_id in result:
+            continue
+        profile, profile_status = catalog.resolve(name, {"WaterFactor": water_factor}, ("+HARD", "+VALID"))
+        result[surface_id] = RbrSurface(
+            surface_id=surface_id,
+            name=name,
+            ground_type=profile.ground_type,
+            wetness="",
+            depth_class="",
+            hard=profile.hard,
+            bendable=profile.bendable,
+            water_factor=water_factor,
+            soil_thickness=0.0,
+            coefficients={},
+            flags=("+HARD", "+VALID"),
+            profile=profile,
+            profile_status=profile_status,
+            physics_fingerprint=fingerprint,
+            catalog_version=catalog.version,
+        )
     return result
 
 
