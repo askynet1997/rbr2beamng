@@ -252,19 +252,24 @@ def _invalid_zip_entry(
     archive: zipfile.ZipFile,
     expected_sizes: Mapping[str, int],
 ) -> str | None:
-    """First entry whose local header is unreadable or whose size differs
-    from ``expected_sizes``, found without decompressing anything."""
-    sizes: dict[str, int] = {}
+    """Check duplicate paths, local headers and expected sizes without decompression."""
+    seen: set[str] = set()
     for info in archive.infolist():
+        key = info.filename.casefold()
+        if key in seen:
+            return info.filename
+        seen.add(key)
         try:
             archive.open(info).close()
         except zipfile.BadZipFile:
             return info.filename
-        sizes[info.filename] = info.file_size
-    return next(
-        (name for name, size in expected_sizes.items() if sizes.get(name) != size),
-        None,
-    )
+    for name, size in expected_sizes.items():
+        try:
+            if archive.getinfo(name).file_size != size:
+                return name
+        except KeyError:
+            return name
+    return None
 
 
 def install_zip(

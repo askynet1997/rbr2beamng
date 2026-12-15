@@ -807,7 +807,8 @@ def _original_render_groups(
             center = (verts.min(axis=0) + verts.max(axis=0)) * 0.5
             cell_x = int(math.floor(float(center[0]) / _RENDER_CELL_SIZE))
             cell_y = int(math.floor(float(center[1]) / _RENDER_CELL_SIZE))
-            cell_prefix = f"original_cell_{cell_x}_{cell_y}"
+            # Preserve negative coordinates through filename slugification.
+            cell_prefix = f"original_cell_{cell_x}_{cell_y}".replace("-", "m")
             for part in group_parts:
                 target_name = (
                     f"{cell_prefix}_static"

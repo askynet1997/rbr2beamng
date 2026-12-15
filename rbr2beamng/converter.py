@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import math
+import os
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -170,7 +171,7 @@ def _asset_name(
     collision_box: tuple[float, ...] = (),
 ) -> str:
     suffix = "" if mode == "normal" else f"_{mode}"
-    digest = hashlib.sha1(source.name.casefold().encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha1(source.as_posix().casefold().encode("utf-8")).hexdigest()[:8]
     if collision_box:
         box_digest = hashlib.sha1(
             repr(collision_box).encode("ascii")
@@ -1794,6 +1795,7 @@ def _build_assets(
     usage: dict[AssetKey, list[StageObject]] = {}
     for stage_object in stage.objects:
         usage.setdefault(_asset_key(stage_object), []).append(stage_object)
+    mesh_root = os.path.commonpath([source.parent for source, _, _ in usage]) if usage else ""
     asset_lod_bands, invalid_lod_ranges = _asset_lod_bands(
         stage,
         options.use_visual_lods,
@@ -1957,7 +1959,7 @@ def _build_assets(
             collision_triangles = 0
             if effective_output_parts:
                 target_name = _asset_name(
-                    target_source,
+                    target_source.relative_to(mesh_root),
                     target_mode,
                     lod_range,
                     target_box,
@@ -2656,17 +2658,8 @@ def _build_instances(
             stage_object.draw_instanced,
             stage_object.clone_count,
         )
-        mesh_digest = hashlib.sha1(stage_object.mesh_path.name.casefold().encode("utf-8")).hexdigest()[:8]
-        forest_key = f"{slugify(level_id)}_{slugify(stage_object.mesh_name)[:60]}_{mesh_digest}"
-        if mode != "normal":
-            forest_key += f"_{mode}"
-        forest_key += "_" + hashlib.sha1(
-            repr(lod_range).encode("ascii")
-        ).hexdigest()[:6]
-        if collision_box:
-            forest_key += "_box_" + hashlib.sha1(
-                repr(collision_box).encode("ascii")
-            ).hexdigest()[:6]
+        if forest_candidate and shape_vfs is not None:
+            forest_key = f"{slugify(level_id)}_{Path(shape_vfs).stem}"
         decomposed = decompose_matrices(matrices)
         item_mins, item_maxs = _transform_bounds(bounds_min, bounds_max, matrices)
         for transform_index, (matrix, transform) in enumerate(zip(matrices, decomposed)):

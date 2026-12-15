@@ -14,11 +14,11 @@ Some issues are to be expected, so both bug reports and fixes are welcome.
 > To help with this, the software will try to identify and display licensing details and creator contact information for each stage.
 
 <p align="center">
-  <a href="ingame1.jpg"><img src="ingame1.jpg" width="32%" alt="Driver cam with pacenotes" title="Driver cam with pacenotes"></a>
-  <a href="ingame2.jpg"><img src="ingame2.jpg" width="32%" alt="Physics conversion details" title="Physics conversion details"></a>
-  <a href="ingame3.jpg"><img src="ingame3.jpg" width="32%" alt="RBR Road Conditions mod" title="RBR Road Conditions mod"></a>
+  <a href="screenshots/ingame1.jpg"><img src="screenshots/ingame1.jpg" width="32%" alt="Driver cam with pacenotes" title="Driver cam with pacenotes"></a>
+  <a href="screenshots/ingame2.jpg"><img src="screenshots/ingame2.jpg" width="32%" alt="Physics conversion details" title="Physics conversion details"></a>
+  <a href="screenshots/ingame3.jpg"><img src="screenshots/ingame3.jpg" width="32%" alt="RBR Road Conditions mod" title="RBR Road Conditions mod"></a>
   <br>
-  <a href="start_clocks.webp"><img src="start_clocks.webp" width="97%" alt="Working RBR start countdown clocks (Warthog, TAG Heuer, ALGE-TIMING, Certina)" title="Working RBR start countdown clocks (Warthog, TAG Heuer, ALGE-TIMING, Certina)"></a>
+  <a href="screenshots/start_clocks.webp"><img src="screenshots/start_clocks.webp" width="97%" alt="Working RBR start countdown clocks (Warthog, TAG Heuer, ALGE-TIMING, Certina)" title="Working RBR start countdown clocks (Warthog, TAG Heuer, ALGE-TIMING, Certina)"></a>
 </p>
 
 ## How to convert a stage with GUI (using prebuilt binaries)
@@ -28,11 +28,11 @@ Some issues are to be expected, so both bug reports and fixes are welcome.
  3. If the RBR/BeamNG folders were detected correctly, double click any stage.
 
 <p align="center">
-  <a href="main.png"><img src="main.png" width="48%" alt="Stage list and conversion settings" title="Stage list and conversion settings"></a>
-  <a href="permissions.png"><img src="permissions.png" width="48%" alt="Licensing and permissions review before converting" title="Licensing and permissions review before converting"></a>
+  <a href="screenshots/main.png"><img src="screenshots/main.png" width="48%" alt="Stage list and conversion settings" title="Stage list and conversion settings"></a>
+  <a href="screenshots/permissions.png"><img src="screenshots/permissions.png" width="48%" alt="Licensing and permissions review before converting" title="Licensing and permissions review before converting"></a>
   <br>
-  <a href="options.png"><img src="options.png" width="48%" alt="Surface physics options" title="Surface physics options"></a>
-  <a href="pacenotes_preview.png"><img src="pacenotes_preview.png" width="48%" alt="Pacenote preview, RBR vs BeamNG" title="Pacenote preview, RBR vs BeamNG"></a>
+  <a href="screenshots/options.png"><img src="screenshots/options.png" width="48%" alt="Surface physics options" title="Surface physics options"></a>
+  <a href="screenshots/pacenotes_preview.png"><img src="screenshots/pacenotes_preview.png" width="48%" alt="Pacenote preview, RBR vs BeamNG" title="Pacenote preview, RBR vs BeamNG"></a>
 </p>
 
 ## How to convert a stage with GUI (without prebuilt binaries)

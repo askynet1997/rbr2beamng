@@ -43,6 +43,7 @@ def main() -> None:
     _run(RELEASE_FOLDER / "rbr2beamng-cli.exe", "--version")
     shutil.copytree(ROOT / "rbr2beamng" / "licenses", RELEASE_FOLDER / "licenses")
     shutil.copy2(ROOT / "README.md", RELEASE_FOLDER / "README.md")
+    shutil.copytree(ROOT / "screenshots", RELEASE_FOLDER / "screenshots")
     _archive_release()
     print(f"Built {ARCHIVE.relative_to(ROOT)}")
 
